@@ -63,15 +63,37 @@ namespace ondefx
         AmpPlugin::Biquad bq[4];
         int biquadType = -1;
         juce::String key;
+        // Saturations : écrêtage suréchantillonné x8 (sans repliement), signal propre gardé pour l'overdrive.
+        std::unique_ptr<juce::dsp::Oversampling<float>> os;
+        std::vector<float> clean[2];
+        float osLp[2] {};
+        double adaaX[2] {}, adaaF[2] {};
+        // Réverbération à ressort : second ressort (ligne courte), passe-tout de dispersion et filtres de boucle.
+        std::vector<float> line2[2];
+        int mask2 = 0;
+        float sap[2][2][16] {}, slp[2][2] {}, shp[2][2] {}, shpx[2][2] {};                 // précision double : la primitive peut être grande
+        int maxBlock = 0;
         void clear()
         {
             for (auto& l : line) std::fill (l.begin(), l.end(), 0.0f);
             writePos = 0; phase = 0; env = 0; gain = 1;
             std::memset (lp, 0, sizeof (lp)); std::memset (hp, 0, sizeof (hp)); std::memset (ap, 0, sizeof (ap)); std::memset (dc, 0, sizeof (dc));
             std::memset (octLp, 0, sizeof (octLp)); std::memset (prev, 0, sizeof (prev)); std::memset (fb, 0, sizeof (fb));
-            flip[0] = flip[1] = 1;
+            flip[0] = flip[1] = 1; osLp[0] = osLp[1] = 0;
+            adaaX[0] = adaaX[1] = adaaF[0] = adaaF[1] = 0;
+            for (auto& l : line2) std::fill (l.begin(), l.end(), 0.0f);
+            std::memset (sap, 0, sizeof (sap)); std::memset (slp, 0, sizeof (slp)); std::memset (shp, 0, sizeof (shp)); std::memset (shpx, 0, sizeof (shpx));
+            if (os != nullptr) os->reset();
             for (auto& b : bq) b.reset();
             key.clear();
+        }
+        inline float read2 (int c, float delaySamples) const
+        {
+            const float pos = (float) writePos - delaySamples;
+            const int i = (int) std::floor (pos);
+            const float t = pos - (float) i;
+            const auto& l = line2[c];
+            return l[(size_t) (i & mask2)] * (1.0f - t) + l[(size_t) ((i + 1) & mask2)] * t;
         }
         inline float read (int c, float delaySamples) const
         {
@@ -152,10 +174,18 @@ namespace ondefx
     {
         rate = info.sampleRate;
         int size = 1; while (size < (int) (rate * 2.2)) size <<= 1;      // 2 s de retard au plus
+        const int block = juce::jlimit (64, 8192, info.blockSizeSamples * 2);
         for (auto& st : states)
         {
             for (auto& l : st->line) l.assign ((size_t) size, 0.0f);
             st->mask = size - 1;
+            st->maxBlock = block;
+            st->os = std::make_unique<juce::dsp::Oversampling<float>> (2, 3, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false);
+            st->os->initProcessing ((size_t) block);
+            for (auto& v : st->clean) v.assign ((size_t) block, 0.0f);
+            int size2 = 1; while (size2 < (int) (rate * 0.12)) size2 <<= 1;
+            for (auto& l : st->line2) l.assign ((size_t) size2, 0.0f);
+            st->mask2 = size2 - 1;
             st->clear();
         }
         lastType.fill (-1);
@@ -166,9 +196,83 @@ namespace ondefx
     namespace
     {
         inline float softClip (float x) { return x / (1.0f + std::abs (x)); }
-        inline float hardClip (float x) { const float a = std::abs (x); return x / std::pow (1.0f + std::pow (a, 6.0f), 1.0f / 6.0f); }
         inline float onePole (float& s, float x, float a) { s += a * (x - s); return s; }
         float coef (double hz, double fs) { return 1.0f - (float) std::exp (-juce::MathConstants<double>::twoPi * hz / fs); }
+    }
+
+    // Overdrive, distorsion, fuzz : filtrage d'entrée au rythme normal, écrêtage huit fois plus vite (les harmoniques
+    // ne se replient pas en grésillement), condensateur de contre-réaction (passe-bas doux), filtrage de sortie.
+    // Courbes d'écrêtage et leurs primitives (anti-repliement par primitive, « ADAA » : la sortie est la moyenne
+    // exacte de la courbe entre deux échantillons, ce qui supprime l'essentiel du repliement des écrêtages durs).
+    static inline double logCosh (double x) { const double a = std::abs (x); return a + std::log1p (std::exp (-2.0 * a)) - 0.69314718055994531; }
+    static inline double clipCurve (int type, double x)
+    {
+        if (type == pedals::overdrive) return std::atan (x) * 0.63;
+        if (type == pedals::distortion) return juce::jlimit (-1.0, 1.0, x) * 0.7;
+        return x > 0 ? std::tanh (x) : std::tanh (x * 0.6) * 0.8;
+    }
+    static inline double clipPrimitive (int type, double x)
+    {
+        if (type == pedals::overdrive) return 0.63 * (x * std::atan (x) - 0.5 * std::log1p (x * x));
+        if (type == pedals::distortion) { const double a = std::abs (x); return 0.7 * (a <= 1.0 ? 0.5 * x * x : a - 0.5); }
+        return x > 0 ? logCosh (x) : 0.8 / 0.6 * logCosh (x * 0.6);
+    }
+
+    static void processDrive (PedalboardPlugin::State& st, int type, const float* k, juce::AudioBuffer<float>& buf, int chans, int start, int n, double fs)
+    {
+        const float level = juce::Decibels::decibelsToGain (-18.0f + k[2] * 30.0f);
+        const float clipLp = coef (type == pedals::overdrive ? 11000.0 : type == pedals::distortion ? 9000.0 : 7500.0, fs * 8.0);
+        for (int done = 0; done < n;)
+        {
+            const int m = juce::jmin (st.maxBlock, n - done), s0 = start + done;
+            for (int c = 0; c < chans; ++c)
+            {
+                float* d = buf.getWritePointer (c, s0);
+                for (int i = 0; i < m; ++i)
+                {
+                    const float x = d[i];
+                    if (type == pedals::overdrive)
+                    {
+                        // Bosse dans les médiums ; le grave reste en partie propre (garde l'attaque).
+                        const float clean = onePole (st.lp[c][0], x, coef (180.0, fs));
+                        st.clean[c][(size_t) i] = clean;
+                        d[i] = st.bq[0].process (x - clean, c) * (1.0f + k[0] * 80.0f);
+                    }
+                    else if (type == pedals::distortion) d[i] = st.bq[0].process (x, c) * (1.0f + k[0] * 250.0f);
+                    else d[i] = st.bq[0].process (x, c) * (1.0f + k[0] * 700.0f);
+                }
+            }
+            juce::dsp::AudioBlock<float> block (buf.getArrayOfWritePointers(), (size_t) chans, (size_t) s0, (size_t) m);
+            auto up = st.os->processSamplesUp (block);
+            for (size_t c = 0; c < up.getNumChannels(); ++c)
+            {
+                float* d = up.getChannelPointer (c);
+                for (size_t i = 0; i < up.getNumSamples(); ++i)
+                {
+                    // Overdrive : diodes en contre-réaction (arctangente) ; distorsion : diodes à la masse (écrêtage
+                    // franc) ; fuzz : transistors, asymétrique.
+                    const double x1 = d[i], x0 = st.adaaX[c];
+                    const double f1 = clipPrimitive (type, x1);
+                    const double v = std::abs (x1 - x0) > 1.0e-5 ? (f1 - st.adaaF[c]) / (x1 - x0) : clipCurve (type, 0.5 * (x1 + x0));
+                    st.adaaX[c] = x1; st.adaaF[c] = f1;
+                    d[i] = onePole (st.osLp[c], (float) v, clipLp);
+                }
+            }
+            st.os->processSamplesDown (block);
+            for (int c = 0; c < chans; ++c)
+            {
+                float* d = buf.getWritePointer (c, s0);
+                for (int i = 0; i < m; ++i)
+                {
+                    float y = d[i];
+                    if (type == pedals::overdrive) y = st.bq[1].process (y, c) + st.clean[c][(size_t) i] * 0.35f;
+                    else if (type == pedals::distortion) y = st.bq[2].process (st.bq[1].process (y, c), c);
+                    else { const float bias = onePole (st.dc[c][0], y, coef (8.0, fs)); y = st.bq[1].process (y - bias, c); }
+                    d[i] = y * level;
+                }
+            }
+            done += m;
+        }
     }
 
     void PedalboardPlugin::applyToBuffer (const te::PluginRenderContext& fc)
@@ -201,6 +305,11 @@ namespace ondefx
                 if (type == pedals::eq) { st.bq[0].set (3, 120.0, 0.7, -12.0 + k[0] * 24.0, fs); st.bq[1].set (2, 800.0, 0.8, -12.0 + k[1] * 24.0, fs); st.bq[2].set (4, 3200.0, 0.7, -12.0 + k[2] * 24.0, fs); }
                 if (type == pedals::boost) st.bq[0].set (4, 2500.0, 0.7, -6.0 + k[1] * 12.0, fs);
                 if (type == pedals::spring) st.bq[0].set (0, 1500.0 + k[1] * 5000.0, 0.7, 0, fs);
+            }
+            if ((type == pedals::overdrive || type == pedals::distortion || type == pedals::fuzz) && st.os != nullptr)
+            {
+                processDrive (st, type, k, buf, chans, start, n, fs);
+                continue;
             }
             const float lfoHz = 0.05f + k[0] * k[0] * 9.95f;
             for (int i = 0; i < n; ++i)
@@ -237,33 +346,7 @@ namespace ondefx
                             y = x * (1.0f - k[3]) + wet * k[3];
                             break;
                         }
-                        case pedals::overdrive:
-                        {
-                            // Bosse dans les médiums, écrêtage doux, le grave reste en partie propre (garde l'attaque).
-                            const float clean = onePole (st.lp[c][0], x, coef (180.0, fs));
-                            const float mid = st.bq[0].process (x - clean, c);
-                            float d = std::atan (mid * (1.0f + k[0] * 80.0f)) * 0.63f;
-                            d = st.bq[1].process (d, c);
-                            y = (d + clean * 0.35f) * juce::Decibels::decibelsToGain (-18.0f + k[2] * 30.0f);
-                            break;
-                        }
-                        case pedals::distortion:
-                        {
-                            float d = st.bq[0].process (x, c) * (1.0f + k[0] * 250.0f);
-                            d = hardClip (d) * 0.7f;
-                            d = st.bq[2].process (st.bq[1].process (d, c), c);
-                            y = d * juce::Decibels::decibelsToGain (-18.0f + k[2] * 30.0f);
-                            break;
-                        }
-                        case pedals::fuzz:
-                        {
-                            float d = st.bq[0].process (x, c) * (1.0f + k[0] * 700.0f);
-                            d = d > 0 ? std::tanh (d) : std::tanh (d * 0.6f) * 0.8f;       // asymétrique : grain et souffle
-                            const float bias = onePole (st.dc[c][0], d, coef (8.0, fs));
-                            d = st.bq[1].process (d - bias, c);
-                            y = d * juce::Decibels::decibelsToGain (-18.0f + k[2] * 30.0f);
-                            break;
-                        }
+                        // overdrive, distorsion, fuzz : processDrive (suréchantillonné).
                         case pedals::octave:
                         {
                             // Octave basse : bascule à chaque passage par zéro de la fondamentale ; haute : redressement.
@@ -340,14 +423,35 @@ namespace ondefx
                         }
                         case pedals::spring:
                         {
-                            // Ressort : boucle de retard avec des passe-tout (dispersion, « boing ») et amortissement.
-                            const float loop = (33.0f + (c == 1 ? 4.0f : 0.0f)) * (float) fs / 1000.0f;
-                            float s2 = st.read (c, loop);
-                            for (int j = 0; j < 6; ++j) { const float a = 0.62f; const float yy = -a * s2 + st.ap[c][j]; st.ap[c][j] = s2 + a * yy; s2 = yy; }
-                            const float decay = std::pow (0.001f, (33.0f / 1000.0f) / (0.5f + k[0] * 3.5f));
-                            st.line[c][(size_t) st.writePos] = x + s2 * decay;
-                            const float wet = st.bq[0].process (s2, c);
-                            y = x * (1.0f - 0.4f * k[2]) + wet * k[2] * 1.5f;
+                            // Deux ressorts de longueurs différentes. Dans chacun, 16 passe-tout dispersent le son : les
+                            // graves arrivent après les aigus (le « boing » descendant du ressort) ; les transducteurs
+                            // coupent le grave et l'extrême aigu ; la longueur bouge à peine (le ressort oscille).
+                            const float wob = 1.0f + 0.003f * (float) std::sin (juce::MathConstants<double>::twoPi * (0.7 * (double) st.writePos / fs + c * 0.3));
+                            const float lpC = coef (4200.0, fs), hpC = (float) std::exp (-juce::MathConstants<double>::twoPi * 140.0 / fs);
+                            float wet = 0;
+                            for (int sp = 0; sp < 2; ++sp)
+                            {
+                                const float lenMs = (sp == 0 ? 31.0f : 39.5f) + (c == 1 ? 2.3f : 0.0f);
+                                const float delay = lenMs * (float) fs / 1000.0f * wob;
+                                float s2 = sp == 0 ? st.read (c, delay) : st.read2 (c, delay);
+                                for (int j = 0; j < 16; ++j)
+                                {
+                                    const float a = 0.58f + 0.08f * (float) (j % 3);
+                                    const float yy = -a * s2 + st.sap[sp][c][j];
+                                    st.sap[sp][c][j] = s2 + a * yy;
+                                    s2 = yy;
+                                }
+                                s2 = onePole (st.slp[sp][c], s2, lpC);
+                                const float hp = hpC * (st.shp[sp][c] + s2 - st.shpx[sp][c]);
+                                st.shpx[sp][c] = s2; st.shp[sp][c] = hp; s2 = hp;
+                                const float decay = std::pow (0.001f, (lenMs / 1000.0f) / ((0.5f + k[0] * 3.5f) * 1.8f));   // 1,8 : pertes des filtres de boucle (mesuré)
+                                const float feed = 0.5f * x + s2 * decay;
+                                if (sp == 0) st.line[c][(size_t) st.writePos] = feed;
+                                else st.line2[c][(size_t) (st.writePos & st.mask2)] = feed;
+                                wet += s2;
+                            }
+                            wet = st.bq[0].process (wet, c);
+                            y = x * (1.0f - 0.4f * k[2]) + wet * k[2] * 1.4f;
                             break;
                         }
                         case pedals::eq:

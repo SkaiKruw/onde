@@ -98,6 +98,25 @@ namespace libraries
                 if (nsdf[(size_t) lag] > 0.9 * best && nsdf[(size_t) lag] >= nsdf[(size_t) lag - 1] && nsdf[(size_t) lag] >= nsdf[(size_t) lag + 1]) { bestLag = lag; break; }
             return bestLag > 0 && best > 0.5 ? r->sampleRate / bestLag : 0.0;
         }
+
+        // Niveau perçu d'un échantillon : RMS (dB) sur 0,4 s à partir de l'attaque (la crête).
+        double measureLoudness (const juce::File& f)
+        {
+            juce::AudioFormatManager fm; fm.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (f));
+            if (r == nullptr) return -100.0;
+            const int len = (int) juce::jmin<juce::int64> (r->lengthInSamples, (juce::int64) (r->sampleRate * 3.0));
+            if (len < 64) return -100.0;
+            juce::AudioBuffer<float> b ((int) juce::jmin (2u, r->numChannels), len);
+            r->read (&b, 0, len, 0, true, b.getNumChannels() > 1);
+            int peakAt = 0; float peak = 0;
+            for (int c = 0; c < b.getNumChannels(); ++c)
+                for (int i = 0; i < len; ++i) if (std::abs (b.getSample (c, i)) > peak) { peak = std::abs (b.getSample (c, i)); peakAt = i; }
+            const int from = juce::jmax (0, peakAt - (int) (r->sampleRate * 0.01)), n = juce::jmin (len - from, (int) (r->sampleRate * 0.4));
+            double e = 0;
+            for (int c = 0; c < b.getNumChannels(); ++c) for (int i = 0; i < n; ++i) e += b.getSample (c, from + i) * b.getSample (c, from + i);
+            return n > 0 ? 10.0 * std::log10 (e / (n * b.getNumChannels()) + 1.0e-12) : -100.0;
+        }
     }
 
     int buildInstrumentsFromSamples (const juce::File& root, const juce::File& outDir, std::function<void (float)> progress)
@@ -154,11 +173,25 @@ namespace libraries
             const auto artName = names[key] + (samples.front().prefix.isNotEmpty() && ! names[key].containsIgnoreCase (samples.front().prefix) ? " " + samples.front().prefix : juce::String());
             const auto lower = artName.toLowerCase();
             const bool shortArt = lower.contains ("spic") || lower.contains ("pizz") || lower.contains ("stac") || lower.contains ("hit") || lower.contains ("short");
+            // Niveaux : les échantillons de ces bibliothèques ne sont pas normalisés ; une note qui n'a qu'une prise
+            // pianissimo la jouerait aussi pour un toucher fort, et les notes voisines sauteraient de 20 dB. Chaque zone
+            // est donc alignée sur le niveau de la nuance qu'elle joue (médiane des échantillons de cette nuance sur
+            // toute la tessiture : le gain d'enregistrement variait d'une séance à l'autre, pas le jeu du musicien).
+            std::vector<double> loud;
+            for (auto& s : samples) loud.push_back (measureLoudness (s.file));
+            auto median = [] (std::vector<double> v) { if (v.empty()) return -100.0; std::sort (v.begin(), v.end()); return v[v.size() / 2]; };
+            auto expected = [&] (int layer, int)
+            {
+                std::vector<double> all;
+                for (size_t k = 0; k < samples.size(); ++k) if (samples[k].layer == layer && loud[k] > -90.0) all.push_back (loud[k]);
+                return median (all);
+            };
             juce::String sfzText;
             sfzText << "// Instrument créé par Onde à partir des échantillons de « " << names[key] << " » (" << automapVersion << ")\n";
             sfzText << "<global> ampeg_release=" << (shortArt ? "0.12" : "0.35") << (shortArt ? " loop_mode=one_shot" : "") << "\n";
-            for (auto& s : samples)
+            for (size_t si = 0; si < samples.size(); ++si)
             {
+                const auto& s = samples[si];
                 const auto it = std::find (noteList.begin(), noteList.end(), s.note);
                 const size_t i = (size_t) std::distance (noteList.begin(), it);
                 const int lo = i == 0 ? s.note - 4 : (noteList[i - 1] + s.note) / 2 + 1;
@@ -175,7 +208,29 @@ namespace libraries
                 sfzText << "<region> sample=" << s.file.getRelativePathFrom (outDir).replaceCharacter ('\\', '/')
                         << " pitch_keycenter=" << (s.note + offset) << " lokey=" << juce::jlimit (0, 127, lo + offset) << " hikey=" << juce::jlimit (0, 127, hi + offset)
                         << " lovel=" << lovel << " hivel=" << hivel;
-                if (maxRr > 1) sfzText << " seq_length=" << maxRr << " seq_position=" << juce::jlimit (1, maxRr, s.rr);
+                {
+                    // Nuance jouée par cette zone : celle dont le centre est le plus proche du milieu de sa plage.
+                    const double mid = 0.5 * (lovel + hivel);
+                    int target = s.layer; double bestDist = 1.0e9;
+                    for (auto l : layers) if (std::abs (centre (l) - mid) < bestDist) { bestDist = std::abs (centre (l) - mid); target = l; }
+                    const double want = expected (target, s.note);
+                    if (loud[si] > -90.0 && want > -90.0)
+                    {
+                        const double gain = juce::jlimit (-15.0, 18.0, want - loud[si]);
+                        if (std::abs (gain) >= 0.5) sfzText << " volume=" << juce::String (gain, 1);
+                    }
+                }
+                // Variations alternées : seulement celles qui existent pour cette note et cette couche (une couche
+                // qui n'a que « RR2 » jouerait sinon une frappe sur deux en silence).
+                if (maxRr > 1)
+                {
+                    std::vector<int> rrs;
+                    for (auto& o : samples) if (o.note == s.note && o.layer == s.layer) rrs.push_back (o.rr);
+                    std::sort (rrs.begin(), rrs.end());
+                    rrs.erase (std::unique (rrs.begin(), rrs.end()), rrs.end());
+                    if (rrs.size() > 1)
+                        sfzText << " seq_length=" << (int) rrs.size() << " seq_position=" << (int) (std::find (rrs.begin(), rrs.end(), s.rr) - rrs.begin()) + 1;
+                }
                 sfzText << "\n";
             }
             const auto file = outDir.getChildFile (juce::File::createLegalFileName (artName.trim()) + ".sfz");
@@ -185,15 +240,80 @@ namespace libraries
         return made;
     }
 
+    juce::File ensureGmDrumKit()
+    {
+        // Batterie Virtuosity rangée selon la norme General MIDI (celle des rythmes MIDI, du batteur d'Onde et des
+        // claviers) : charleston fermée sur 42 quelle que soit la pédale, ouverte sur 46, side stick sur 37, six toms
+        // répartis entre les deux fûts du kit (accordés de quelques demi-tons). Fichiers créés à côté du kit original.
+        const auto programs = ondefx::librariesFolder().getChildFile ("virtuosity").getChildFile ("Programs");
+        const auto kit = programs.getChildFile ("02-full-kit.sfz"), keymap = programs.getChildFile ("keymaps").getChildFile ("keymap.sfz");
+        const auto out = programs.getChildFile (gmDrumKitFile), outKeymap = programs.getChildFile ("keymaps").getChildFile ("onde_gm.sfz");
+        if (! kit.existsAsFile() || ! keymap.existsAsFile()) return {};
+        if (out.existsAsFile() && outKeymap.existsAsFile() && out.loadFileAsString().upToFirstOccurrenceOf ("\n", false, false).contains (gmDrumKitVersion)) return out;
+
+        auto map = keymap.loadFileAsString();
+        const std::pair<const char*, const char*> defines[] = {
+            { "$SNARE_CROSSSTICK_KEY", "37" }, { "$SNARE_STICKSHOT1_KEY", "88" },
+            { "$LTOM_CENTER_KEY", "43" }, { "$LTOM_OFFCENTER_KEY", "97" }, { "$LTOM_RIMSHOT_KEY", "99" }, { "$LTOM_CROSSSTICK_KEY", "100" },
+            { "$HTOM_CENTER_KEY", "48" }, { "$HTOM_OFFCENTER_KEY", "98" },
+            { "$HH_CLOSED_KEY", "42" }, { "$HH_PEDAL_KEY", "44" }, { "$HH_OPEN_KEY", "46" }, { "$HH_HALF_KEY", "90" }, { "$HH_34_KEY", "94" },
+            { "$HH_CLOSED_LOCC", "0" }, { "$HH_CLOSED_HICC", "127" }, { "$HH_OPEN_LOCC", "0" }, { "$HH_OPEN_HICC", "127" },
+            { "$HH_HALF_LOCC", "0" }, { "$HH_HALF_HICC", "127" }, { "$HH_34_LOCC", "0" }, { "$HH_34_HICC", "127" } };
+        juce::StringArray lines = juce::StringArray::fromLines (map);
+        for (auto& line : lines)
+        {
+            const auto tokens = juce::StringArray::fromTokens (line.trim(), " \t", {});
+            if (tokens.size() < 2 || tokens[0] != "#define") continue;
+            for (auto& [name, value] : defines)
+                if (tokens[1] == name) line = juce::String ("#define ") + name + " " + value + "   // Onde : rangement General MIDI";
+        }
+        outKeymap.replaceWithText ("// Disposition General MIDI créée par Onde (" + juce::String (gmDrumKitVersion) + ")\n" + lines.joinIntoString ("\n"));
+
+        auto text = kit.loadFileAsString().replace ("#include \"keymaps/keymap.sfz\"", "#include \"keymaps/onde_gm.sfz\"");
+        // Mélange des micros, mesuré à l'écoute (Onde --ecoute) : la grosse caisse d'origine dépasse la caisse claire de
+        // 9 dB ; à 64 l'écart tombe à 3 dB comme sur une batterie bien prise. Un peu de micro d'ambiance pour la pièce.
+        {
+            auto kitLines = juce::StringArray::fromLines (text);
+            for (auto& line : kitLines)
+            {
+                if (line.trim().startsWith ("set_cc101=")) line = "set_cc101=64";
+                if (line.trim().startsWith ("set_cc109=")) line = "set_cc109=60";
+            }
+            text = kitLines.joinIntoString ("\n");
+        }
+        juce::String head;
+        head << "// Batterie Virtuosity au format General MIDI, créée par Onde (" << gmDrumKitVersion << ")\n"
+             << "<control>\n"
+             << "set_cc4=127\n"
+             << "onde_reference_key=38\n"                      // niveau commun mesuré sur la caisse claire
+             // Toms : 41 et 43 sur le fût grave, 45 entre les deux, 47 / 48 / 50 sur le fût aigu (≈ 2,5 demi-tons d'écart).
+             << "onde_remap_41=43 onde_retune_41=-250\n"
+             << "onde_remap_45=43 onde_retune_45=250\n"
+             << "onde_remap_47=48 onde_retune_47=-250\n"
+             << "onde_remap_50=48 onde_retune_50=250\n"
+             // Cymbales sans équivalent dans le kit : china -> crash plate, crash 2 -> crash « sizzle » (déjà sur 57).
+             << "onde_remap_52=55\n\n";
+        out.replaceWithText (head + text);
+        return out;
+    }
+
     int refreshGeneratedInstruments()
     {
         int rebuilt = 0;
+        ensureGmDrumKit();
         for (auto& info : catalog())
         {
             const auto dir = folderFor (info).getChildFile ("Instruments Onde");
             if (! dir.isDirectory()) continue;
-            const auto first = dir.findChildFiles (juce::File::findFiles, false, "*.sfz");
-            if (! first.isEmpty() && first[0].loadFileAsString().upToFirstOccurrenceOf ("\n", false, false).contains (automapVersion)) continue;
+            // Tous les fichiers sont vérifiés : une régénération interrompue (Onde fermé en cours) est reprise.
+            const auto files = dir.findChildFiles (juce::File::findFiles, false, "*.sfz");
+            bool upToDate = ! files.isEmpty();
+            for (auto& f : files)
+            {
+                const auto head = f.loadFileAsString().upToFirstOccurrenceOf ("\n", false, false);
+                if (head.startsWith (juce::String::fromUTF8 ("// Instrument créé par Onde")) && ! head.contains (automapVersion)) { upToDate = false; break; }
+            }
+            if (upToDate) continue;
             if (buildInstrumentsFromSamples (folderFor (info), dir, nullptr) > 0) ++rebuilt;
         }
         return rebuilt;

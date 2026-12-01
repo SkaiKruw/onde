@@ -1,6 +1,7 @@
 #include "EditContext.h"
 #include "OndeSynth.h"
 #include "OndeFx2.h"
+#include "OndeSampler.h"
 
 juce::String Action::keyText() const
 {
@@ -191,6 +192,8 @@ juce::String EditContext::formatTime (double seconds)
 
 bool EditContext::prepareAudioProxies (te::Edit& e, int timeoutMs)
 {
+    // Instruments enregistrés : leurs échantillons doivent être chargés avant le rendu (sinon le début serait muet).
+    ondefx::waitForSamplers (e, juce::jmax (timeoutMs, 120000));
     // Tracktion génère ces fichiers depuis un minuteur du fil principal : on le laisse tourner en attendant.
     auto pending = [&e]
     {

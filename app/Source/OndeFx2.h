@@ -164,13 +164,15 @@ namespace ondefx
 {
     //==============================================================================
     // Ampli : simulation d'ampli guitare / basse (code original). Porte de bruit, pédale de boost (bosse dans les
-    // médiums, grave resserré), préampli à 1 à 4 étages à lampe suréchantillonné x4, égaliseur (graves, médiums,
-    // aigus, présence), étage de puissance, baffle simulé (résonance du haut-parleur, coupure des aigus selon la
-    // position du micro). Cinq modèles : clair, crunch, lead, moderne (très saturé, serré), basse.
-    class AmpPlugin  : public OndeEffect
+    // médiums, grave resserré), préampli à 1 à 4 étages à lampe suréchantillonné x8, égaliseur (graves, médiums,
+    // aigus, présence), étage de puissance, baffle (réponse impulsionnelle de haut-parleur calculée par Onde :
+    // résonance du caisson, modes de fractionnement du cône, chute des aigus selon la position du micro, réflexion
+    // du sol, couleur du micro ; convolution). Cinq modèles : clair, crunch, lead, moderne (très saturé, serré), basse.
+    class AmpPlugin  : public OndeEffect, private juce::AsyncUpdater
     {
     public:
         explicit AmpPlugin (te::PluginCreationInfo);
+        ~AmpPlugin() override                        { cancelPendingUpdate(); }
         static const char* xmlTypeName;
         static const char* getPluginName()           { return "Onde Ampli"; }
         juce::String getName() const override        { return "Onde Ampli"; }
@@ -195,12 +197,23 @@ namespace ondefx
             float magnitudeDb (double hz, double fs) const;
             void set (int type, double f, double q, double gainDb, double fs);   // 0 passe-bas 1 passe-haut 2 cloche 3 plateau grave 4 plateau aigu
         };
+        // Réponse impulsionnelle du baffle (phase minimale) ; curveDb : réponse en fréquence sur 20 Hz - 20 kHz
+        // (cabCurvePoints points, échelle logarithmique) pour l'affichage.
+        static constexpr int cabCurvePoints = 160;
+        static juce::AudioBuffer<float> makeCabinetIR (int cab, float micPosition, int micType, double sampleRate, float* curveDb);
     private:
         void updateFilters();
+        void handleAsyncUpdate() override            { buildCabinet(); }
+        void buildCabinet();
         double rate = 48000.0;
-        std::unique_ptr<juce::dsp::Oversampling<float>> oversampling;
+        std::unique_ptr<juce::dsp::Oversampling<float>> oversampling, powerOversampling;
         int preparedBlock = 0;
-        Biquad tone[4], cab[5], boostMid, inputHP, tight, micEq[3];
+        std::vector<float> keepBuf[2];                   // basse : grave propre, échantillon par échantillon
+        Biquad tone[4], boostMid, inputHP, tight;
+        juce::dsp::Convolution cabConv;
+        juce::String cabKey, cabBuilt;                // réglages du baffle demandés / en place
+        std::array<float, cabCurvePoints> cabCurve {};
+        juce::CriticalSection curveLock;
         std::vector<float> roomLine[2];
         int roomPos = 0, roomMask = 0;
         float sagEnv[2] {}, roomLP[2] {};

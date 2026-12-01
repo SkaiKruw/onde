@@ -22,7 +22,8 @@ namespace sfz
 
     bool Instrument::hasNote (int note) const
     {
-        for (auto& r : regions) if (! r.releaseTrigger && note >= r.lokey && note <= r.hikey) return true;
+        if (note >= 0 && note < 128 && remap[(size_t) note] >= 0) note = remap[(size_t) note];
+        for (auto& r : regions) if (! r.releaseTrigger && ! r.silence && note >= r.lokey && note <= r.hikey) return true;
         return false;
     }
 
@@ -122,9 +123,13 @@ namespace sfz
             for (auto& [k, v] : group) o[k] = v;
             for (auto& [k, v] : region) o[k] = v;
             auto it = o.find ("sample");
-            if (it == o.end() || it->second.isEmpty() || it->second.startsWithChar ('*')) { region.clear(); return; }   // *sine… : non géré
+            if (it == o.end() || it->second.isEmpty()) { region.clear(); return; }
             Region r;
-            r.sample = defaultPath.getChildFile (it->second.trim().replaceCharacter ('\\', '/'));
+            if (it->second.trim().equalsIgnoreCase ("*silence")) r.silence = true;            // étouffe sans rien jouer
+            else if (it->second.startsWithChar ('*')) { region.clear(); return; }              // *sine… : non géré
+            else r.sample = defaultPath.getChildFile (it->second.trim().replaceCharacter ('\\', '/'));
+            // Zones déclenchées par un contrôleur (bruit de pédale : on_loccN) : pas jouées par les notes.
+            for (auto& [k, v] : o) if (k.startsWith ("on_locc") || k.startsWith ("on_hicc")) { region.clear(); return; }
             if (has (o, "key")) { r.lokey = r.hikey = r.keycenter = key (o, "key", 60); }
             r.lokey = key (o, "lokey", r.lokey); r.hikey = key (o, "hikey", r.hikey);
             r.keycenter = key (o, "pitch_keycenter", has (o, "key") ? r.keycenter : 60);
@@ -135,23 +140,51 @@ namespace sfz
             r.tune = num (o, "tune", 0) + num (o, "pitch", 0);
             // Réglages pilotés par contrôleur (« ampeg_sustain_oncc103=100 ») : évalués avec la valeur de départ du
             // contrôleur (set_ccN), comme les bibliothèques le prévoient à l'ouverture.
+            // Courbes de contrôleur prédéfinies (SFZ) : 0 linéaire, 1 bipolaire (-1..1, centre = 0), 2 inversée,
+            // 3 bipolaire inversée, 4 carré, 5 racine, 6 racine inversée.
+            auto curve = [] (int index, float x)
+            {
+                switch (index)
+                {
+                    case 1: return 2.0f * x - 1.0f;
+                    case 2: return 1.0f - x;
+                    case 3: return 1.0f - 2.0f * x;
+                    case 4: return x * x;
+                    case 5: return std::sqrt (x);
+                    case 6: return std::sqrt (1.0f - x);
+                    default: return x;
+                }
+            };
+            // Contributions des contrôleurs à un réglage : « base_onccN », « base_ccN » et « baseccN » (ancienne forme),
+            // évaluées avec la valeur de départ du contrôleur (set_ccN), comme à l'ouverture de la bibliothèque.
+            auto ccTerms = [&] (const juce::String& base, std::function<void (float amount, float shaped)> use)
+            {
+                for (auto& [k, val] : o)
+                {
+                    juce::String rest;
+                    if (k.startsWith (base + "_oncc")) rest = k.substring (base.length() + 5);
+                    else if (k.startsWith (base + "_cc")) rest = k.substring (base.length() + 3);
+                    else if (k.startsWith (base + "cc")) rest = k.substring (base.length() + 2);
+                    else continue;
+                    if (rest.isEmpty() || ! rest.containsOnly ("0123456789")) continue;
+                    const int n = juce::jlimit (0, 127, rest.getIntValue());
+                    const int c = (int) num (o, (base + "_curvecc" + rest).toRawUTF8(), 0);
+                    use (val.getFloatValue(), curve (c, inst->ccDefaults[(size_t) n] / 127.0f));
+                }
+            };
             auto withCc = [&] (const char* base, float def)
             {
                 float v = num (o, base, def);
-                const juce::String prefix = juce::String (base) + "_oncc";
-                for (auto& [k, val] : o)
-                    if (k.startsWith (prefix) && k.substring (prefix.length()).containsOnly ("0123456789"))
-                        v += val.getFloatValue() * inst->ccDefaults[(size_t) juce::jlimit (0, 127, k.substring (prefix.length()).getIntValue())] / 127.0f;
+                ccTerms (base, [&v] (float amount, float shaped) { v += amount * shaped; });
                 return v;
             };
-            r.volume = withCc ("volume", 0) + num (o, "gain", 0);
+            r.volume = withCc ("volume", 0) + withCc ("gain", 0);
             {
                 float amp = num (o, "amplitude", 100.0f) / 100.0f;
-                for (auto& [k, val] : o)
-                    if (k.startsWith ("amplitude_oncc") && k.substring (14).containsOnly ("0123456789"))
-                        amp *= val.getFloatValue() / 100.0f * inst->ccDefaults[(size_t) juce::jlimit (0, 127, k.substring (14).getIntValue())] / 127.0f;
+                ccTerms ("amplitude", [&amp] (float amount, float shaped) { amp *= amount / 100.0f * shaped; });
                 r.volume += juce::Decibels::gainToDecibels (juce::jmax (0.0001f, amp));
             }
+            r.tune += withCc ("tune", 0) - num (o, "tune", 0);
             r.pan = num (o, "pan", 0);
             r.ampVeltrack = num (o, "amp_veltrack", 100);
             r.pitchKeytrack = num (o, "pitch_keytrack", 100);
@@ -175,6 +208,39 @@ namespace sfz
             r.seqPosition = juce::jmax (1, (int) num (o, "seq_position", 1));
             r.lorand = num (o, "lorand", 0); r.hirand = num (o, "hirand", 1);
             r.group = (int) num (o, "group", 0); r.offBy = (int) num (o, "off_by", 0);
+            {
+                const auto mode = o.count ("off_mode") ? o["off_mode"].trim().toLowerCase() : juce::String();
+                if (has (o, "off_time")) { r.offMode = 2; r.offTime = juce::jmax (0.001f, num (o, "off_time", 0.006f)); }
+                else if (mode == "normal") r.offMode = 1;
+            }
+            r.notePolyphony = juce::jmax (0, (int) num (o, "note_polyphony", 0));
+            r.polyphony = juce::jmax (0, (int) num (o, "polyphony", 0));
+            r.rtDecay = juce::jmax (0.0f, num (o, "rt_decay", 0));
+            r.ampRandom = juce::jmax (0.0f, num (o, "amp_random", 0));
+            r.offsetRandom = juce::jmax (0, (int) num (o, "offset_random", 0));
+            {
+                // Fondus enchaînés par contrôleur (valeurs par défaut de la norme : entrée 0-0, sortie 127-127).
+                std::map<int, std::array<float, 4>> fades;      // cc -> in lo, in hi, out lo, out hi (-1 : absent)
+                for (auto& [k, v] : o)
+                {
+                    int slot = -1; juce::String rest;
+                    if (k.startsWith ("xfin_locc")) { slot = 0; rest = k.substring (9); }
+                    else if (k.startsWith ("xfin_hicc")) { slot = 1; rest = k.substring (9); }
+                    else if (k.startsWith ("xfout_locc")) { slot = 2; rest = k.substring (10); }
+                    else if (k.startsWith ("xfout_hicc")) { slot = 3; rest = k.substring (10); }
+                    if (slot < 0 || rest.isEmpty() || ! rest.containsOnly ("0123456789")) continue;
+                    auto f = fades.try_emplace (rest.getIntValue(), std::array<float, 4> { -1, -1, -1, -1 }).first;
+                    f->second[(size_t) slot] = v.getFloatValue();
+                }
+                for (auto& [cc, f] : fades)
+                {
+                    if (cc < 0 || cc > 127) continue;
+                    if (f[0] >= 0 || f[1] >= 0) r.ccFades.push_back ({ cc, juce::jmax (0.0f, f[0]), juce::jmax (0.0f, f[1]), true });
+                    if (f[2] >= 0 || f[3] >= 0) r.ccFades.push_back ({ cc, f[2] >= 0 ? f[2] : 127.0f, f[3] >= 0 ? f[3] : 127.0f, false });
+                }
+                const char* velKeys[4] = { "xfin_lovel", "xfin_hivel", "xfout_lovel", "xfout_hivel" };
+                for (int k = 0; k < 4; ++k) if (has (o, velKeys[k])) r.xfVel[k] = num (o, velKeys[k], 0);
+            }
             r.attack = juce::jmax (0.0005f, withCc ("ampeg_attack", 0.001f));
             r.hold = withCc ("ampeg_hold", 0);
             r.decay = withCc ("ampeg_decay", 0);
@@ -182,7 +248,7 @@ namespace sfz
             r.release = juce::jmax (0.005f, withCc ("ampeg_release", 0.05f));
             r.pan = juce::jlimit (-100.0f, 100.0f, withCc ("pan", 0));
             const auto trigger = o.count ("trigger") ? o["trigger"].trim().toLowerCase() : juce::String ("attack");
-            r.releaseTrigger = trigger == "release";
+            r.releaseTrigger = trigger == "release" || trigger == "release_key";
             r.trigger = trigger == "first" ? 2 : trigger == "legato" ? 3 : r.releaseTrigger ? 1 : 0;
             const auto loopMode = o.count ("loop_mode") ? o["loop_mode"] : (o.count ("loopmode") ? o["loopmode"] : juce::String());
             r.oneShot = loopMode == "one_shot";
@@ -267,6 +333,9 @@ namespace sfz
                 defaultPath = file.getParentDirectory().getChildFile (p.trimCharactersAtStart ("/"));
             }
             if (level == Level::control && name == "note_offset") noteOffset = value.getIntValue();
+            if (level == Level::control && name.startsWith ("onde_remap_")) { const int n = name.substring (11).getIntValue(); if (n >= 0 && n < 128) inst->remap[(size_t) n] = juce::jlimit (0, 127, noteFromText (value)); }
+            if (level == Level::control && name == "onde_reference_key") inst->referenceKey = noteFromText (value);
+            if (level == Level::control && name.startsWith ("onde_retune_")) { const int n = name.substring (12).getIntValue(); if (n >= 0 && n < 128) inst->remapTune[(size_t) n] = value.getFloatValue(); }
             if (level == Level::control && name.startsWith ("set_hdcc")) { const int n = name.substring (8).getIntValue(); if (n >= 0 && n < 128) inst->ccDefaults[(size_t) n] = value.getFloatValue() * 127.0f; }
             if (level == Level::control && name.startsWith ("set_cc")) { const int n = name.substring (6).getIntValue(); if (n >= 0 && n < 128) inst->ccDefaults[(size_t) n] = value.getFloatValue(); }
             i = valueEnd;
@@ -315,6 +384,7 @@ namespace sfz
         for (auto& r : inst.regions)
         {
             if (shouldStop && shouldStop()) return;
+            if (r.silence) continue;
             if (! r.sample.existsAsFile()) if (auto f = locate (r.sample); f.existsAsFile()) r.sample = f;
             const auto path = r.sample.getFullPathName();
             if (cache.count (path)) continue;
@@ -333,6 +403,62 @@ namespace sfz
         }
         inst.samples = std::move (cache);
         if (missing > 0 && inst.error.isEmpty()) inst.error = juce::String (missing) + juce::String::fromUTF8 (" échantillon(s) introuvable(s)");
+        inst.loudnessDb = referenceLoudness (inst);
+    }
+
+    float referenceLoudness (const Instrument& inst)
+    {
+        // Touche de référence : celle que la bibliothèque indique (onde_reference_key), sinon le do central, sinon le
+        // milieu de la tessiture ; vélocité 100, réglages de départ (contrôleurs, articulation).
+        int lo = 127, hi = 0;
+        for (auto& r : inst.regions) if (! r.releaseTrigger && ! r.silence) { lo = std::min (lo, r.lokey); hi = std::max (hi, r.hikey); }
+        if (lo > hi) return -100.0f;
+        int key = inst.referenceKey >= 0 ? inst.referenceKey : (inst.hasNote (60) ? 60 : (lo + hi) / 2);
+        for (int d = 0; d < 24 && ! inst.hasNote (key); ++d) key += (d % 2 ? d : -d);
+        const int vel = 100;
+        double energy = 0;
+        for (auto& r : inst.regions)
+        {
+            if (r.releaseTrigger || r.silence || key < r.lokey || key > r.hikey || vel < r.lovel || vel > r.hivel) continue;
+            if (r.swLast >= 0 && r.swLast != inst.swDefault) continue;
+            if (r.seqLength > 1 && r.seqPosition != 1) continue;
+            if (! (0.5f >= r.lorand && 0.5f < r.hirand)) continue;
+            bool ok = true;
+            float fade = 1.0f;
+            for (auto& [cc, l, h] : r.ccRanges) if (inst.ccDefaults[(size_t) cc] < l || inst.ccDefaults[(size_t) cc] > h) ok = false;
+            for (auto& f : r.ccFades)
+            {
+                const float x = inst.ccDefaults[(size_t) f.cc];
+                float t = f.hi > f.lo ? juce::jlimit (0.0f, 1.0f, (x - f.lo) / (f.hi - f.lo)) : (x >= f.hi ? 1.0f : 0.0f);
+                fade *= std::sqrt (f.in ? t : 1.0f - t);
+            }
+            if (! ok || fade < 0.001f) continue;
+            auto it = inst.samples.find (r.sample.getFullPathName());
+            if (it == inst.samples.end()) continue;
+            const auto& data = it->second->data;
+            const int len = data.getNumSamples();
+            if (len == 0) continue;
+            int peakAt = 0; float peak = 0;
+            for (int c = 0; c < data.getNumChannels(); ++c)
+                for (int i = 0; i < len; ++i) if (std::abs (data.getSample (c, i)) > peak) { peak = std::abs (data.getSample (c, i)); peakAt = i; }
+            const int n = juce::jmin (len - peakAt, (int) (it->second->rate * 0.4));
+            double e = 0;
+            for (int c = 0; c < data.getNumChannels(); ++c) for (int i = 0; i < n; ++i) e += data.getSample (c, peakAt + i) * data.getSample (c, peakAt + i);
+            e /= juce::jmax (1, n * data.getNumChannels());
+            const float v = vel / 127.0f, vt = r.ampVeltrack / 100.0f;
+            float velGain = (1.0f - vt) + vt * v * v;
+            if (! r.velCurve.empty())
+            {
+                std::vector<std::pair<int, float>> pts = r.velCurve;
+                if (pts.front().first > 0) pts.insert (pts.begin(), { 0, 0.0f });
+                if (pts.back().first < 127) pts.push_back ({ 127, 1.0f });
+                for (size_t k = 1; k < pts.size(); ++k)
+                    if (vel <= pts[k].first) { const float f = (float) (vel - pts[k - 1].first) / (float) juce::jmax (1, pts[k].first - pts[k - 1].first); velGain = juce::jmap (f, pts[k - 1].second, pts[k].second); break; }
+            }
+            const double g = juce::Decibels::decibelsToGain (r.volume) * velGain * fade;
+            energy += e * g * g;
+        }
+        return energy > 0 ? (float) (10.0 * std::log10 (energy)) : -100.0f;
     }
 }
 
@@ -392,6 +518,7 @@ namespace ondefx
     {
         const sfz::Region* region = nullptr;
         std::shared_ptr<sfz::Sample> sample;
+        std::shared_ptr<sfz::Instrument> owner;          // garde l'instrument (et ses zones) en vie tant que la voix sonne
         int note = -1;
         bool active = false, held = false, releasing = false;
         double pos = 0, inc = 1;
@@ -414,12 +541,14 @@ namespace ondefx
         declare ("velsens", juce::String::fromUTF8 ("Sensibilité au toucher"), { 0.0f, 1.0f }, 1.0f, [] (float v) { return juce::String (juce::roundToInt (v * 100)) + " %"; });
         declare ("tune", "Accord", { -100.0f, 100.0f }, 0.0f, [] (float v) { return juce::String (juce::roundToInt (v)) + " ct"; });
         declare ("width", juce::String::fromUTF8 ("Largeur stéréo"), { 0.0f, 1.5f }, 1.0f, [] (float v) { return juce::String (juce::roundToInt (v * 100)) + " %"; });
-        for (int i = 0; i < 96; ++i) voices.push_back (std::make_unique<Voice>());
+        for (int i = 0; i < 256; ++i) voices.push_back (std::make_unique<Voice>());   // batterie multi-micros : beaucoup de voix
         startLoading();
+        startTimer (2000);                                 // libère les anciens instruments que plus aucune voix ne joue
     }
 
     SamplerPlugin::~SamplerPlugin()
     {
+        stopTimer();
         cancelPendingUpdate();
         stopLoading = true;
         if (loader.joinable()) loader.join();
@@ -453,15 +582,24 @@ namespace ondefx
 
     void SamplerPlugin::handleAsyncUpdate() { startLoading(); }
 
+    void SamplerPlugin::timerCallback() { releaseRetired(); }
+
+    void SamplerPlugin::releaseRetired()
+    {
+        const juce::ScopedLock sl (instrumentLock);
+        retired.erase (std::remove_if (retired.begin(), retired.end(), [] (auto& p) { return p.use_count() <= 1; }), retired.end());
+    }
+
     void SamplerPlugin::startLoading()
     {
+        releaseRetired();
         const auto file = getInstrumentFile();
         if (file.getFullPathName() == loadedPath && (instrument != nullptr || loading)) return;
         loadedPath = file.getFullPathName();
         stopLoading = true;
         if (loader.joinable()) loader.join();
         stopLoading = false;
-        if (file == juce::File()) { const juce::ScopedLock sl (instrumentLock); instrument.reset(); return; }
+        if (file == juce::File()) { const juce::ScopedLock sl (instrumentLock); if (instrument != nullptr) retired.push_back (instrument); instrument.reset(); return; }
         loading = true; progress = 0.0f;
         loader = std::thread ([this, file]
         {
@@ -469,7 +607,15 @@ namespace ondefx
             progress = 0.1f;
             if (inst->error.isEmpty() || ! inst->regions.empty()) sfz::loadSamples (*inst, [this] { return stopLoading.load(); });
             if (stopLoading) { loading = false; return; }
-            { const juce::ScopedLock sl (instrumentLock); instrument = inst; }
+            {
+                // L'ancien instrument n'est jamais détruit ici ni par le thread audio : il attend dans « retired »
+                // que plus aucune voix ne l'utilise (libéré ensuite depuis le thread des messages).
+                const juce::ScopedLock sl (instrumentLock);
+                if (instrument != nullptr) retired.push_back (instrument);
+                instrument = inst;
+            }
+            // Niveau commun : chaque instrument amené au même niveau de référence (ses nuances restent les siennes).
+            normGain = inst->loudnessDb > -90.0f ? juce::Decibels::decibelsToGain (juce::jlimit (-12.0f, 24.0f, referenceLevelDb - inst->loudnessDb)) : 1.0f;
             currentSwitch = inst->swDefault;
             progress = 1.0f;
             loading = false;
@@ -481,6 +627,17 @@ namespace ondefx
         const auto end = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
         while (loading && juce::Time::getMillisecondCounter() < end) juce::Thread::sleep (10);
         return ! loading;
+    }
+
+    void SamplerPlugin::startPendingLoad()
+    {
+        if (juce::MessageManager::existsAndIsCurrentThread()) handleUpdateNowIfNeeded();
+    }
+
+    void waitForSamplers (te::Edit& edit, int timeoutMs)
+    {
+        for (auto* p : te::getAllPlugins (edit, false))
+            if (auto* s = dynamic_cast<SamplerPlugin*> (p)) { s->startPendingLoad(); s->waitUntilLoaded (timeoutMs); }
     }
 
     void SamplerPlugin::initialise (const te::PluginInitialisationInfo& info) { rate = info.sampleRate; reset(); }
@@ -498,16 +655,63 @@ namespace ondefx
         if (w.blockSize1 > 0) auditionQueue[(size_t) w.startIndex1] = { note, velocity };
     }
 
-    void SamplerPlugin::startRegion (const sfz::Region& r, int note, int velocity, float gainScale)
+    void SamplerPlugin::chokeVoice (Voice& v)
+    {
+        // Voix coupée (groupe exclusif, polyphonie) : selon la zone, vite, avec son relâchement ou en off_time.
+        if (! v.active || v.region == nullptr) return;
+        const auto& r = *v.region;
+        const float t = r.offMode == 1 ? juce::jmax (0.01f, r.release) : r.offMode == 2 ? r.offTime : 0.006f;
+        v.releasing = true; v.held = false; v.stage = 4;
+        v.releaseCoef = std::exp (-6.9f / (t * (float) rate));
+    }
+
+    void SamplerPlugin::startRegion (const sfz::Region& r, int key, int note, int velocity, float gainScale, float extraCents)
     {
         std::shared_ptr<sfz::Instrument> inst;
         { const juce::ScopedTryLock sl (instrumentLock); if (! sl.isLocked()) return; inst = instrument; }
         if (inst == nullptr) return;
+        // Groupes exclusifs (charleston fermée qui coupe l'ouverte…), y compris par les zones « silence ».
+        if (r.group != 0)
+            for (auto& v : voices) if (v->active && ! v->releasing && v->region != nullptr && v->region->offBy == r.group && v->event != currentEvent) chokeVoice (*v);
+        if (r.silence) return;
         auto it = inst->samples.find (r.sample.getFullPathName());
         if (it == inst->samples.end() || it->second->data.getNumSamples() == 0) return;
-        // Groupes exclusifs (charleston fermée qui coupe l'ouverte…).
-        if (r.group != 0)
-            for (auto& v : voices) if (v->active && v->region != nullptr && v->region->offBy == r.group && v->event != currentEvent) { v->releasing = true; v->stage = 4; v->releaseCoef = std::exp (-1.0f / (0.01f * (float) rate)); }
+        // Fondus enchaînés : par contrôleur (mélange de micros, guitare acoustique / électrique) et par vélocité.
+        float fade = 1.0f;
+        for (auto& f : r.ccFades)
+        {
+            const float x = ccValues[(size_t) f.cc];
+            float t = f.hi > f.lo ? juce::jlimit (0.0f, 1.0f, (x - f.lo) / (f.hi - f.lo)) : (x >= f.hi ? 1.0f : 0.0f);
+            if (! f.in) t = 1.0f - t;
+            fade *= std::sqrt (t);                         // courbe « puissance » : volume constant au milieu
+        }
+        if (r.xfVel[0] >= 0 || r.xfVel[1] >= 0)
+        {
+            const float lo = juce::jmax (0.0f, r.xfVel[0]), hi = juce::jmax (0.0f, r.xfVel[1]);
+            fade *= std::sqrt (hi > lo ? juce::jlimit (0.0f, 1.0f, (velocity - lo) / (hi - lo)) : (velocity >= hi ? 1.0f : 0.0f));
+        }
+        if (r.xfVel[2] >= 0 || r.xfVel[3] >= 0)
+        {
+            const float lo = r.xfVel[2] >= 0 ? r.xfVel[2] : 127.0f, hi = r.xfVel[3] >= 0 ? r.xfVel[3] : 127.0f;
+            fade *= std::sqrt (1.0f - (hi > lo ? juce::jlimit (0.0f, 1.0f, (velocity - lo) / (hi - lo)) : (velocity >= hi ? 1.0f : 0.0f)));
+        }
+        if (fade < 0.001f) return;
+        // Polyphonie de la note (piano : la corde refrappée remplace la précédente) et du groupe.
+        auto limit = [this, &r] (int max, auto&& same)
+        {
+            if (max <= 0) return;
+            for (;;)
+            {
+                int count = 0; Voice* oldest = nullptr;
+                for (auto& x : voices)
+                    if (x->active && ! x->releasing && x->region != nullptr && same (*x))
+                    { ++count; if (oldest == nullptr || x->age < oldest->age) oldest = x.get(); }
+                if (count < max || oldest == nullptr) return;
+                chokeVoice (*oldest);
+            }
+        };
+        limit (r.notePolyphony, [&] (const Voice& x) { return x.note == note && x.region->group == r.group; });
+        limit (r.polyphony, [&] (const Voice& x) { return x.region->group == r.group; });
         Voice* v = nullptr;
         for (auto& x : voices) if (! x->active) { v = x.get(); break; }
         if (v == nullptr) { v = voices[0].get(); for (auto& x : voices) if ((x->releasing && ! v->releasing) || (x->releasing == v->releasing && x->age < v->age)) v = x.get(); }
@@ -524,14 +728,20 @@ namespace ondefx
                 if (velocity <= pts[k].first) { const float f = (float) (velocity - pts[k - 1].first) / (float) juce::jmax (1, pts[k].first - pts[k - 1].first); velGain = juce::jmap (f, pts[k - 1].second, pts[k].second); break; }
             velGain = (1.0f - velsens) + velsens * velGain;
         }
-        const float gain = juce::Decibels::decibelsToGain (r.volume) * velGain * gainScale;
+        float db = r.volume;
+        if (r.ampRandom > 0) db += (random.nextFloat() - 0.5f) * r.ampRandom;          // jeu humain : jamais deux coups identiques
+        if (r.rtDecay > 0 && r.releaseTrigger)
+            db -= r.rtDecay * (float) ((double) (clock - noteOnClock[(size_t) note]) / rate);   // le son de relâchement s'éteint avec la note
+        const float gain = juce::Decibels::decibelsToGain (db) * velGain * gainScale * fade;
         const float pan = juce::jlimit (-1.0f, 1.0f, r.pan / 100.0f);
+        v->owner = inst;                                  // l'éventuel ancien propriétaire reste gardé par « retired »
         v->region = &r; v->sample = it->second; v->note = note;
         v->active = true; v->held = true; v->releasing = false; v->age = ++voiceCounter;
         v->event = currentEvent;
         v->delayLeft = (int) (r.delay * rate);
-        v->pos = (double) juce::jlimit<juce::int64> (0, (juce::int64) v->sample->data.getNumSamples() - 1, r.offset);
-        const double semis = (note - r.keycenter) * (r.pitchKeytrack / 100.0) + r.transpose + (r.tune + value ("tune")) / 100.0;
+        const juce::int64 start = r.offset + (r.offsetRandom > 0 ? random.nextInt (r.offsetRandom + 1) : 0);
+        v->pos = (double) juce::jlimit<juce::int64> (0, (juce::int64) v->sample->data.getNumSamples() - 1, start);
+        const double semis = (key - r.keycenter) * (r.pitchKeytrack / 100.0) + r.transpose + (r.tune + extraCents + value ("tune")) / 100.0;
         v->inc = std::pow (2.0, semis / 12.0) * v->sample->rate / rate;
         v->gainL = gain * std::sqrt (0.5f * (1.0f - pan)) * 1.414f;
         v->gainR = gain * std::sqrt (0.5f * (1.0f + pan)) * 1.414f;
@@ -554,17 +764,21 @@ namespace ondefx
         if (! isSwitch) for (auto& r : inst->regions) if (r.swLast == note) { isSwitch = true; break; }
         if (isSwitch) { currentSwitch = note; return; }
         if (inst.get() != ccSource) { ccValues = inst->ccDefaults; ccSource = inst.get(); }   // contrôleurs de départ de l'instrument
+        // Touche rangée ailleurs (batterie au format General MIDI) : joue la zone de la touche cible, accordée.
+        const int key = inst->remap[(size_t) note] >= 0 ? inst->remap[(size_t) note] : note;
+        const float cents = inst->remapTune[(size_t) note];
         int othersHeld = 0;
         for (int k = 0; k < 128; ++k) if (k != note && noteHeld[(size_t) k]) ++othersHeld;
         noteVelocity[(size_t) note] = velocity;
         noteHeld[(size_t) note] = true;
-        const int counter = ++seqCounter[(size_t) note];
+        noteOnClock[(size_t) note] = clock;
+        const int counter = ++seqCounter[(size_t) key];
         ++currentEvent;                                    // zones d'une même touche : jamais coupées entre elles
         const float rnd = random.nextFloat();
         const int sw = currentSwitch.load();
         for (auto& r : inst->regions)
         {
-            if (r.releaseTrigger || note < r.lokey || note > r.hikey || velocity < r.lovel || velocity > r.hivel) continue;
+            if (r.releaseTrigger || key < r.lokey || key > r.hikey || velocity < r.lovel || velocity > r.hivel) continue;
             if (r.swLast >= 0 && r.swLast != sw) continue;
             if ((r.trigger == 2 && othersHeld > 0) || (r.trigger == 3 && othersHeld == 0)) continue;   // première note / note liée
             bool ccOk = true;
@@ -572,7 +786,7 @@ namespace ondefx
             if (! ccOk) continue;
             if (r.seqLength > 1 && ((counter - 1) % r.seqLength) + 1 != r.seqPosition) continue;
             if (rnd < r.lorand || rnd >= r.hirand) continue;
-            startRegion (r, note, velocity, 1.0f);
+            startRegion (r, key, note, velocity, 1.0f, cents);
         }
     }
 
@@ -589,11 +803,17 @@ namespace ondefx
         std::shared_ptr<sfz::Instrument> inst;
         { const juce::ScopedTryLock sl (instrumentLock); if (! sl.isLocked()) return; inst = instrument; }
         if (inst == nullptr) return;
+        const int key = inst->remap[(size_t) note] >= 0 ? inst->remap[(size_t) note] : note;
         const int velocity = juce::jmax (1, noteVelocity[(size_t) note]);
         const int sw = currentSwitch.load();
+        ++currentEvent;
         for (auto& r : inst->regions)
-            if (r.releaseTrigger && note >= r.lokey && note <= r.hikey && velocity >= r.lovel && velocity <= r.hivel && (r.swLast < 0 || r.swLast == sw))
-                startRegion (r, note, velocity, 1.0f);
+        {
+            if (! r.releaseTrigger || key < r.lokey || key > r.hikey || velocity < r.lovel || velocity > r.hivel || (r.swLast >= 0 && r.swLast != sw)) continue;
+            bool ccOk = true;
+            for (auto& [cc, lo, hi] : r.ccRanges) if (ccValues[(size_t) cc] < lo || ccValues[(size_t) cc] > hi) { ccOk = false; break; }
+            if (ccOk) startRegion (r, key, note, velocity, 1.0f, inst->remapTune[(size_t) note]);
+        }
     }
 
     void SamplerPlugin::renderVoices (float* L, float* R, int start, int n)
@@ -601,7 +821,7 @@ namespace ondefx
         for (auto& vp : voices)
         {
             auto& v = *vp;
-            if (! v.active) continue;
+            if (! v.active) { if (v.owner != nullptr) v.owner.reset(); continue; }   // jamais le dernier lien : rien n'est libéré ici
             int skip = 0;
             if (v.delayLeft > 0) { skip = juce::jmin (n, v.delayLeft); v.delayLeft -= skip; if (skip >= n) continue; }
             const auto& data = v.sample->data;
@@ -683,8 +903,9 @@ namespace ondefx
             }
         }
         renderTo (n);
+        clock += n;
         // Sortie : brillance (passe-bas doux), largeur stéréo, volume.
-        const float gain = juce::Decibels::decibelsToGain (value ("volume")), width = value ("width");
+        const float gain = juce::Decibels::decibelsToGain (value ("volume")) * normGain.load(), width = value ("width");
         const float tone = value ("tone");
         const float cutoff = 800.0f * std::pow (25.0f, tone);
         const float a = tone >= 0.999f ? 1.0f : 1.0f - std::exp (-juce::MathConstants<float>::twoPi * cutoff / (float) rate);

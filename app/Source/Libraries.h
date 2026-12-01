@@ -28,9 +28,13 @@ namespace libraries
     const Info* find (const juce::String& id);
     // Crée des instruments SFZ à partir d'échantillons nommés (note, vélocité, variation) ; renvoie leur nombre.
     int buildInstrumentsFromSamples (const juce::File& samplesRoot, const juce::File& outDir, std::function<void (float)> progress);
-    constexpr const char* automapVersion = "carte v2";
+    constexpr const char* automapVersion = "carte v4";
     // Instruments créés par une version précédente du générateur : recréés (au démarrage, en arrière-plan). Renvoie leur nombre.
     int refreshGeneratedInstruments();
+    // Batterie Virtuosity rangée en General MIDI (créée à côté du kit installé) ; fichier vide si le kit est absent.
+    constexpr const char* gmDrumKitFile = "Onde - batterie GM.sfz";
+    constexpr const char* gmDrumKitVersion = "kit GM v3";
+    juce::File ensureGmDrumKit();
 }
 
 class LibrariesPanel  : public juce::Component, private juce::Timer

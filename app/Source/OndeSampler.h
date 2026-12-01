@@ -23,6 +23,17 @@ namespace sfz
         float delay = 0.0f;                               // départ retardé (accords grattés, bruits)
         std::vector<std::pair<int, float>> velCurve;      // amp_velcurve_N : niveau selon la vélocité
         std::vector<std::tuple<int, float, float>> ccRanges;   // loccN / hiccN : joue seulement si le contrôleur N est dans la plage
+        // Zone « silence » (sample=*silence) : ne joue rien mais coupe son groupe exclusif (étouffement de charleston).
+        bool silence = false;
+        int offMode = 0;                                  // coupée par off_by / polyphonie : 0 rapide, 1 avec son relâchement, 2 off_time
+        float offTime = 0.006f;
+        int notePolyphony = 0, polyphony = 0;             // 0 : sans limite
+        struct Fade { int cc; float lo, hi; bool in; };   // xfin_loccN / xfout_hiccN… : fondus pilotés par contrôleur
+        std::vector<Fade> ccFades;
+        float xfVel[4] { -1, -1, -1, -1 };                // xfin_lovel, xfin_hivel, xfout_lovel, xfout_hivel
+        float rtDecay = 0.0f;                             // relâchement : -N dB par seconde de note tenue
+        float ampRandom = 0.0f;                           // variation aléatoire du niveau (dB)
+        int offsetRandom = 0;
     };
 
     struct Sample { juce::AudioBuffer<float> data; double rate = 44100.0; };
@@ -37,6 +48,13 @@ namespace sfz
         juce::StringArray articulations;                            // noms des articulations (sw_label), par touche
         std::array<juce::String, 128> keyswitchNames;
         std::array<float, 128> ccDefaults {};                     // set_ccN : valeurs de départ des contrôleurs
+        // Extension Onde (<control> onde_remap_N=M onde_retune_N=cents) : la touche N joue la touche M (accordée), pour
+        // ranger une batterie selon la norme General MIDI.
+        std::array<int, 128> remap;
+        std::array<float, 128> remapTune {};
+        Instrument() { remap.fill (-1); }
+        int referenceKey = -1;                                      // onde_reference_key : touche de mesure du niveau
+        float loudnessDb = -100.0f;                                 // niveau mesuré (touche de référence, vélocité 100)
         juce::String error;
         bool hasNote (int note) const;
     };
@@ -46,11 +64,14 @@ namespace sfz
     std::shared_ptr<Instrument> parse (const juce::File&);
     // Charge les échantillons utilisés (formats WAV, FLAC, OGG, AIFF). shouldStop : interruption.
     void loadSamples (Instrument&, std::function<bool()> shouldStop = nullptr);
+    // Niveau (dB RMS) d'une note de référence jouée à la vélocité 100 : sert à amener tous les instruments au même
+    // niveau, quelle que soit la façon dont leurs échantillons ont été enregistrés.
+    float referenceLoudness (const Instrument&);
 }
 
 namespace ondefx
 {
-    class SamplerPlugin  : public OndeEffect, private juce::AsyncUpdater
+    class SamplerPlugin  : public OndeEffect, private juce::AsyncUpdater, private juce::Timer
     {
     public:
         explicit SamplerPlugin (te::PluginCreationInfo);
@@ -79,28 +100,40 @@ namespace ondefx
         bool isLoading() const                       { return loading.load(); }
         float loadProgress() const                   { return progress.load(); }
         bool waitUntilLoaded (int timeoutMs);        // tests, rendu
+        void startPendingLoad();                     // fil des messages : lance tout de suite un chargement demandé
         void auditionNote (int note, float velocity);
         int getCurrentKeyswitch() const              { return currentSwitch.load(); }
 
         struct Voice;
     private:
         void handleAsyncUpdate() override;
+        void timerCallback() override;
         void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;
         void startLoading();
         void noteOn (int note, int velocity);
         void noteOff (int note);
-        void startRegion (const sfz::Region&, int note, int velocity, float gainScale);
+        void startRegion (const sfz::Region&, int key, int note, int velocity, float gainScale, float extraCents);
+        void chokeVoice (Voice&);
         void renderVoices (float* l, float* r, int start, int n);
 
         juce::CachedValue<juce::String> sfzPath;
         double rate = 48000.0;
         mutable juce::CriticalSection instrumentLock;
         std::shared_ptr<sfz::Instrument> instrument, pending;
+        std::vector<std::shared_ptr<sfz::Instrument>> retired;     // anciens instruments encore joués par des voix
+        void releaseRetired();
         std::atomic<bool> loading { false }, stopLoading { false };
         std::atomic<float> progress { 0.0f };
+        std::atomic<float> normGain { 1.0f };                       // niveau commun entre instruments (voir referenceLoudness)
+    public:
+        static constexpr float referenceLevelDb = -26.0f;
+        float getLevelCorrectionDb() const           { return juce::Decibels::gainToDecibels (normGain.load()); }
+    private:
         std::thread loader;
         std::vector<std::unique_ptr<Voice>> voices;
         std::array<int, 128> noteVelocity {}, seqCounter {};
+        std::array<juce::int64, 128> noteOnClock {};
+        juce::int64 clock = 0;                             // échantillons rendus (durée des notes tenues)
         std::array<bool, 128> noteHeld {};
         std::atomic<int> currentSwitch { -1 };
         bool sustainDown = false;
@@ -115,6 +148,9 @@ namespace ondefx
         juce::String loadedPath;
     };
 
+    // Avant un rendu (export, rendre définitif) : attend que les instruments enregistrés aient fini de charger leurs
+    // échantillons, sinon les notes du début seraient muettes.
+    void waitForSamplers (te::Edit&, int timeoutMs = 120000);
     std::unique_ptr<juce::Component> createSamplerEditor (SamplerPlugin&);
     std::function<void()>& openLibrariesHook();          // « Bibliothèques… » (fourni par la fenêtre principale)
     // Dossier des bibliothèques d'Onde (%APPDATA%\Onde\Bibliothèques) et dossiers ajoutés par l'utilisateur.

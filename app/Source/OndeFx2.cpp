@@ -1109,13 +1109,141 @@ namespace ondefx
             { 3, 12.0f, 48.0f, 0.20f,  7500.0f, 110.0f, 700.0f, 1.3f },     // lead
             { 4, 18.0f, 62.0f, 0.10f,  7000.0f, 160.0f, 550.0f, 1.2f },     // moderne
             { 2,  0.0f, 26.0f, 0.10f,  6000.0f,  30.0f, 500.0f, 0.8f } };   // basse
-        struct Cab { float hp, hpQ, res, resDb, resQ, dip, dipDb, lp; };
-        const Cab cabs[5] = {
-            { 20, 0.7f,   0, 0, 1,    0,  0, 20000 },
-            { 70, 0.9f, 110, 3, 1.2f, 0,  0,  6000 },
-            { 75, 1.0f, 100, 4, 1.3f, 450, -1.5f, 5200 },
-            { 85, 1.1f,  95, 5, 1.5f, 400, -2.5f, 4800 },
-            { 40, 0.8f,  70, 3, 1.0f, 800, -3.0f, 3500 } };
+        // Baffles : résonance du haut-parleur dans son caisson (f0, Q), bosse ou perte de grave (dos fermé / ouvert),
+        // creux dans le bas-médium, fréquence de coupure des aigus (micro au centre), intensité des modes de
+        // fractionnement du cône (pics et creux serrés entre 1 et 6 kHz, propres à chaque haut-parleur), graine.
+        struct CabDesign { float f0, q0, lowDb, lowHz, dipDb, dipHz, fc, breakup; juce::uint32 seed; };
+        const CabDesign cabDesigns[5] = {
+            { 20, 0.7f,  0.0f,   0, 0.0f,   0, 20000, 0.0f,  1 },
+            { 95, 1.0f, -5.0f,  90, 0.0f, 500,  5600, 3.0f, 11 },     // 1x12 dos ouvert : grave qui s'échappe, aéré
+            { 88, 1.3f,  1.5f, 110, -1.5f, 450, 5200, 4.0f, 23 },     // 2x12
+            { 82, 1.6f,  3.0f, 100, -2.5f, 420, 4800, 5.0f, 37 },     // 4x12 fermé : grave qui cogne, médium creusé
+            { 52, 1.0f,  2.0f,  70, -2.0f, 700, 3800, 3.0f, 53 } };   // basse
+
+        // FFT complexe (radix 2) : pour reconstruire la phase minimale du baffle à partir de sa réponse en amplitude.
+        void fftInPlace (std::vector<std::complex<double>>& a, bool inverse)
+        {
+            const size_t n = a.size();
+            for (size_t i = 1, j = 0; i < n; ++i)
+            {
+                size_t bit = n >> 1;
+                for (; j & bit; bit >>= 1) j ^= bit;
+                j ^= bit;
+                if (i < j) std::swap (a[i], a[j]);
+            }
+            for (size_t len = 2; len <= n; len <<= 1)
+            {
+                const double ang = juce::MathConstants<double>::twoPi / (double) len * (inverse ? 1 : -1);
+                const std::complex<double> wl (std::cos (ang), std::sin (ang));
+                for (size_t i = 0; i < n; i += len)
+                {
+                    std::complex<double> w (1.0);
+                    for (size_t k = 0; k < len / 2; ++k)
+                    {
+                        const auto u = a[i + k], v = a[i + k + len / 2] * w;
+                        a[i + k] = u + v; a[i + k + len / 2] = u - v;
+                        w *= wl;
+                    }
+                }
+            }
+            if (inverse) for (auto& x : a) x /= (double) n;
+        }
+    }
+
+    juce::AudioBuffer<float> AmpPlugin::makeCabinetIR (int cabIndex, float micPos, int micType, double fs, float* curveDb)
+    {
+        const auto& cd = cabDesigns[juce::jlimit (0, 4, cabIndex)];
+        micPos = juce::jlimit (0.0f, 1.0f, micPos);
+        // Réponse en amplitude (dB) à la fréquence f.
+        juce::Random rnd ((juce::int64) cd.seed);
+        struct Mode { float hz, db, q; };
+        std::vector<Mode> modes;
+        for (int k = 0; k < 11; ++k)
+        {
+            // Modes du cône : espacés à peu près régulièrement en log entre 1,1 et 6,5 kHz, gain alterné +/-.
+            const float t = (k + 0.3f + 0.4f * rnd.nextFloat()) / 11.0f;
+            const float hz = 1100.0f * std::pow (6500.0f / 1100.0f, t);
+            const float sign = (k % 2 == 0 ? 1.0f : -0.8f);
+            modes.push_back ({ hz, sign * cd.breakup * (0.5f + 0.5f * rnd.nextFloat()) * (1.0f - 0.45f * micPos), 3.0f + 5.0f * rnd.nextFloat() });
+        }
+        const float fc = cd.fc * (1.0f - 0.42f * micPos);           // micro vers le bord : moins d'aigus
+        const float combMs = 0.9f + 0.7f * micPos;                    // réflexion du sol / du baffle
+        auto bell = [] (float f, float f0, float q, float db) { const float x = q * (f / f0 - f0 / f); return db / (1.0f + x * x); };
+        auto shelfLow = [] (float f, float f0, float db) { return db / (1.0f + std::pow (f / f0, 2.0f)); };
+        auto shelfHigh = [] (float f, float f0, float db) { return db / (1.0f + std::pow (f0 / f, 2.0f)); };
+        auto magnitudeDb = [&] (float f)
+        {
+            if (cabIndex <= 0) return 0.0f;
+            f = juce::jmax (1.0f, f);
+            // Haut-parleur dans son caisson : passe-haut résonant du second ordre.
+            const float r = f / cd.f0;
+            float db = 20.0f * std::log10 (r * r / std::sqrt ((1.0f - r * r) * (1.0f - r * r) + (r / cd.q0) * (r / cd.q0)));
+            db += bell (f, cd.lowHz, 1.2f, cd.lowDb) + bell (f, cd.dipHz, 1.0f, cd.dipDb);
+            db += bell (f, 2600.0f, 0.9f, 2.5f * (1.0f - micPos));   // présence du cône au centre
+            for (auto& m : modes) db += bell (f, m.hz, m.q, m.db);
+            // Chute des aigus : quatrième ordre à fc, puis plus raide au-delà de 2 fc.
+            db -= 10.0f * std::log10 (1.0f + std::pow (f / fc, 8.0f));
+            db -= 10.0f * std::log10 (1.0f + std::pow (f / (2.2f * fc), 4.0f));
+            // Réflexion : peigne léger (25 %).
+            const float w = juce::MathConstants<float>::twoPi * f * combMs * 0.001f;
+            db += 20.0f * std::log10 (std::sqrt ((1.0f + 0.25f * std::cos (w)) * (1.0f + 0.25f * std::cos (w)) + 0.0625f * std::sin (w) * std::sin (w)));
+            // Couleur du micro : dynamique (bosse de présence), condensateur (air, grave), ruban (doux, chaud).
+            switch (micType)
+            {
+                case 0:  db += shelfLow (f, 150.0f, -1.5f) + bell (f, 4500.0f, 1.2f, 3.5f); break;
+                case 1:  db += shelfLow (f, 120.0f, 1.5f) + bell (f, 4000.0f, 0.9f, 1.0f) + shelfHigh (f, 7000.0f, 2.5f); break;
+                default: db += shelfLow (f, 180.0f, 2.5f) + bell (f, 2500.0f, 0.9f, -1.5f) + shelfHigh (f, 5000.0f, -5.0f); break;
+            }
+            return db;
+        };
+        // Niveau : moyenne de 300 Hz à 3 kHz ramenée à 0 dB (même volume d'un baffle à l'autre).
+        float ref = 0; int refN = 0;
+        for (float f = 300.0f; f <= 3000.0f; f *= 1.05f) { ref += magnitudeDb (f); ++refN; }
+        ref /= (float) juce::jmax (1, refN);
+        if (curveDb != nullptr)
+            for (int i = 0; i < cabCurvePoints; ++i)
+                curveDb[i] = magnitudeDb (20.0f * std::pow (1000.0f, (float) i / (cabCurvePoints - 1))) - ref;
+
+        // Phase minimale (cepstre replié) : l'énergie du haut-parleur arrive d'abord, comme en vrai.
+        int order = 12; while ((1 << order) < (int) (fs * 0.17)) ++order;
+        const size_t n = (size_t) 1 << order;
+        std::vector<std::complex<double>> a (n);
+        for (size_t k = 0; k < n; ++k)
+        {
+            const double f = (k <= n / 2 ? (double) k : (double) (n - k)) * fs / (double) n;
+            const double db = juce::jlimit (-120.0, 40.0, (double) (magnitudeDb ((float) f) - ref));
+            a[k] = std::log (std::pow (10.0, db / 20.0));
+        }
+        fftInPlace (a, true);
+        for (size_t k = 1; k < n / 2; ++k) a[k] *= 2.0;
+        for (size_t k = n / 2 + 1; k < n; ++k) a[k] = 0.0;
+        fftInPlace (a, false);
+        for (auto& x : a) x = std::exp (x);
+        fftInPlace (a, true);
+        const int len = juce::jmax (256, (int) (fs * 0.045));
+        juce::AudioBuffer<float> ir (1, len);
+        const int fade = len / 4;
+        for (int i = 0; i < len; ++i)
+        {
+            const float w = i < len - fade ? 1.0f : 0.5f + 0.5f * std::cos (juce::MathConstants<float>::pi * (float) (i - (len - fade)) / (float) fade);
+            ir.setSample (0, i, (float) a[(size_t) i].real() * w);
+        }
+        return ir;
+    }
+
+    void AmpPlugin::buildCabinet()
+    {
+        // Fil des messages : calcul de la réponse impulsionnelle, chargée par la convolution sans interrompre le son.
+        const int c = juce::jlimit (0, 4, juce::roundToInt (value ("cab")));
+        const int mt = juce::jlimit (0, 2, juce::roundToInt (value ("micType")));
+        const float mic = value ("mic");
+        juce::String key; key << c << ";" << mt << ";" << juce::roundToInt (mic * 50.0f) << ";" << rate;
+        if (key == cabBuilt) return;
+        std::array<float, cabCurvePoints> curve {};
+        auto ir = makeCabinetIR (c, mic, mt, rate, curve.data());
+        { const juce::ScopedLock sl (curveLock); cabCurve = curve; }
+        cabConv.loadImpulseResponse (std::move (ir), rate, juce::dsp::Convolution::Stereo::no, juce::dsp::Convolution::Trim::no, juce::dsp::Convolution::Normalise::no);
+        cabBuilt = key;
     }
 
     void AmpPlugin::Biquad::set (int type, double f, double q, double gainDb, double fs)
@@ -1169,8 +1297,14 @@ namespace ondefx
     {
         rate = info.sampleRate;
         preparedBlock = juce::jlimit (64, 8192, info.blockSizeSamples * 2);
-        oversampling = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false);
+        oversampling = std::make_unique<juce::dsp::Oversampling<float>> (2, 3, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false);   // x8
         oversampling->initProcessing ((size_t) preparedBlock);
+        powerOversampling = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false);
+        powerOversampling->initProcessing ((size_t) preparedBlock);
+        for (auto& k : keepBuf) k.assign ((size_t) preparedBlock, 0.0f);
+        cabBuilt.clear();
+        buildCabinet();                                                     // avant prepare : la réponse est en place dès le premier bloc
+        cabConv.prepare ({ rate, (juce::uint32) preparedBlock, 2 });
         int size = 1; while (size < (int) (rate * 0.08)) size <<= 1;        // 80 ms de réflexions
         for (auto& l : roomLine) l.assign ((size_t) size, 0.0f);
         roomMask = size - 1;
@@ -1181,17 +1315,20 @@ namespace ondefx
     void AmpPlugin::reset()
     {
         if (oversampling) oversampling->reset();
+        if (powerOversampling) powerOversampling->reset();
         for (auto* b : { &boostMid, &inputHP, &tight }) b->reset();
         for (auto& b : tone) b.reset();
-        for (auto& b : cab) b.reset();
+        cabConv.reset();
         for (int s = 0; s < 4; ++s) for (int c = 0; c < 2; ++c) stageHP[s][c] = stageHPx[s][c] = stageLP[s][c] = 0;
         gateEnv = 0; gateGain = 1; lowKeep[0] = lowKeep[1] = 0;
-        for (auto& b : micEq) b.reset();
         for (auto& l : roomLine) std::fill (l.begin(), l.end(), 0.0f);
         roomPos = 0; sagEnv[0] = sagEnv[1] = roomLP[0] = roomLP[1] = 0;
     }
 
-    double AmpPlugin::getLatencySeconds() { return oversampling ? oversampling->getLatencyInSamples() / rate : 0.0; }
+    double AmpPlugin::getLatencySeconds()
+    {
+        return ((oversampling ? oversampling->getLatencyInSamples() : 0.0f) + (powerOversampling ? powerOversampling->getLatencyInSamples() : 0.0f)) / rate;
+    }
 
     void AmpPlugin::updateFilters()
     {
@@ -1209,33 +1346,28 @@ namespace ondefx
         tone[1].set (2, md.midHz, 0.8, (value ("mid") - 5.0f) * 2.4f, fs);
         tone[2].set (4, 3000, 0.7, (value ("treble") - 5.0f) * 2.4f, fs);
         tone[3].set (4, 5500, 0.7, (value ("presence") - 5.0f) * 1.8f, fs);
-        const auto& cb = cabs[c];
-        const double lp = cb.lp * (1.0 - 0.4 * value ("mic"));
-        cab[0].set (1, cb.hp, cb.hpQ, 0, fs);
-        cab[1].set (2, juce::jmax (20.0f, cb.res), cb.resQ, cb.resDb, fs);
-        cab[2].set (2, juce::jmax (20.0f, cb.dip), 1.0, cb.dipDb, fs);
-        cab[3].set (0, lp, 0.75, 0, fs);
-        cab[4].set (0, lp * 1.15, 0.9, 0, fs);
-        // Couleur du micro : dynamique (bosse de présence), condensateur (plus d'air, plus de grave), ruban (doux, chaud).
-        switch (juce::jlimit (0, 2, juce::roundToInt (value ("micType"))))
-        {
-            case 0:  micEq[0].set (3, 150, 0.7, -1.5, fs); micEq[1].set (2, 4500, 1.2, 3.5, fs); micEq[2].set (0, 11000, 0.7, 0, fs); break;
-            case 1:  micEq[0].set (3, 120, 0.7, 1.5, fs);  micEq[1].set (2, 4000, 0.9, 1.0, fs); micEq[2].set (4, 7000, 0.7, 2.5, fs); break;
-            default: micEq[0].set (3, 180, 0.7, 2.5, fs);  micEq[1].set (2, 2500, 0.9, -1.5, fs); micEq[2].set (4, 5000, 0.7, -5.0, fs); break;
-        }
+        // Baffle : recalculé hors du fil audio quand le baffle, le micro ou sa position changent.
+        juce::String ck; ck << c << ";" << juce::jlimit (0, 2, juce::roundToInt (value ("micType"))) << ";" << juce::roundToInt (value ("mic") * 50.0f) << ";" << rate;
+        if (ck != cabBuilt) triggerAsyncUpdate();
     }
 
     float AmpPlugin::responseDb (float hz) const
     {
         float db = 0;
         for (auto& b : tone) db += b.magnitudeDb (hz, rate);
-        if (juce::roundToInt (value ("cab")) > 0) { for (auto& b : cab) db += b.magnitudeDb (hz, rate); for (auto& b : micEq) db += b.magnitudeDb (hz, rate); }
+        if (juce::roundToInt (value ("cab")) > 0)
+        {
+            const float pos = juce::jlimit (0.0f, (float) cabCurvePoints - 1.001f, std::log (juce::jmax (20.0f, hz) / 20.0f) / std::log (1000.0f) * (cabCurvePoints - 1));
+            const int i = (int) pos;
+            const juce::ScopedLock sl (curveLock);
+            db += cabCurve[(size_t) i] + (cabCurve[(size_t) i + 1] - cabCurve[(size_t) i]) * (pos - (float) i);
+        }
         return db;
     }
 
     void AmpPlugin::applyToBuffer (const te::PluginRenderContext& fc)
     {
-        if (fc.destBuffer == nullptr || oversampling == nullptr) return;
+        if (fc.destBuffer == nullptr || oversampling == nullptr || powerOversampling == nullptr) return;
         auto& buf = *fc.destBuffer;
         const int chans = juce::jmin (2, buf.getNumChannels());
         if (chans == 0) return;
@@ -1247,7 +1379,7 @@ namespace ondefx
         const float boostGain = dbToGain (boost * 1.8f);
         const float totalDb = md.minDb + (md.maxDb - md.minDb) * value ("gain") / 10.0f;
         const float perStage = dbToGain (totalDb / md.stages);
-        const float osRate = (float) rate * 4.0f;
+        const float osRate = (float) rate * 8.0f;
         const float lpC = onePoleCoef (md.interLP, osRate), hpC = std::exp (-juce::MathConstants<float>::twoPi * 30.0f / osRate);
         const float level = dbToGain (value ("level")) * (m == 0 ? 0.9f : 0.55f);
         const float gateThr = dbToGain (gateDb);
@@ -1281,9 +1413,9 @@ namespace ondefx
                 for (int c = 0; c < chans; ++c)
                 {
                     float x = buf.getSample (c, start + i) * gateGain;
-                    if (m == 4) lowKeep[c] += keepC * (x - lowKeep[c]);
+                    if (m == 4) { lowKeep[c] += keepC * (x - lowKeep[c]); keepBuf[c][(size_t) i] = lowKeep[c]; }
                     x = inputHP.process (x, c);
-                    if (boost > 0.01f) x = std::tanh (boostMid.process (tight.process (x, c), c) * boostGain);
+                    if (boost > 0.01f) x = boostMid.process (tight.process (x, c), c) * boostGain;   // écrêté plus loin, suréchantillonné
                     buf.setSample (c, start + i, x);
                 }
             }
@@ -1298,6 +1430,7 @@ namespace ondefx
                 for (size_t i = 0; i < up.getNumSamples(); ++i)
                 {
                     float x = d[i];
+                    if (boost > 0.01f) x = std::tanh (x);                    // pédale de boost
                     for (int s = 0; s < md.stages; ++s)
                     {
                         x = std::tanh (x * perStage + md.bias) - biasOut;
@@ -1309,7 +1442,8 @@ namespace ondefx
                 }
             }
             oversampling->processSamplesDown (block);
-            // Égaliseur, étage de puissance, baffle, volume.
+            // Égaliseur, puis affaissement de l'alimentation (sag) : quand on joue fort la tension baisse, la note se
+            // comprime et gonfle. Le niveau de sortie de l'étage de puissance est estimé avant lui (min (|y|, 1/puissance)).
             for (int c = 0; c < chans; ++c)
             {
                 float* d = buf.getWritePointer (c, start);
@@ -1317,26 +1451,51 @@ namespace ondefx
                 {
                     float y = d[i];
                     for (auto& b : tone) y = b.process (y, c);
-                    // Étage de puissance : l'alimentation s'affaisse quand on joue fort (compression, gonflement de la note).
                     y /= 1.0f + sagAmt * sagEnv[c];
-                    y = std::tanh (y * md.power) / md.power;
-                    const float a = std::abs (y);
+                    const float a = std::min (std::abs (y), 1.0f / md.power);
                     sagEnv[c] += (a > sagEnv[c] ? sagAtk : sagRel) * (a - sagEnv[c]);
-                    if (m == 4) y += lowKeep[c] * 0.6f;                      // basse : fondamental propre conservé
-                    if (withCab)
+                    d[i] = y;
+                }
+            }
+            // Étage de puissance suréchantillonné (x4) : son écrêtage ne se replie pas en grésillement.
+            {
+                juce::dsp::AudioBlock<float> pb (buf.getArrayOfWritePointers(), (size_t) chans, (size_t) start, (size_t) n);
+                auto up = powerOversampling->processSamplesUp (pb);
+                for (size_t c = 0; c < up.getNumChannels(); ++c)
+                {
+                    float* d = up.getChannelPointer (c);
+                    for (size_t i = 0; i < up.getNumSamples(); ++i) d[i] = std::tanh (d[i] * md.power) / md.power;
+                }
+                powerOversampling->processSamplesDown (pb);
+            }
+            if (m == 4)
+                for (int c = 0; c < chans; ++c)
+                {
+                    float* d = buf.getWritePointer (c, start);
+                    for (int i = 0; i < n; ++i) d[i] += keepBuf[c][(size_t) i] * 0.6f;   // basse : fondamental propre conservé
+                }
+            if (withCab)
+            {
+                // Baffle (convolution), puis micro d'ambiance.
+                juce::dsp::AudioBlock<float> out (buf.getArrayOfWritePointers(), (size_t) chans, (size_t) start, (size_t) n);
+                juce::dsp::ProcessContextReplacing<float> ctx (out);
+                cabConv.process (ctx);
+            }
+            for (int c = 0; c < chans; ++c)
+            {
+                float* d = buf.getWritePointer (c, start);
+                for (int i = 0; i < n; ++i)
+                {
+                    float y = d[i];
+                    if (withCab && room > 0.001f && ! roomLine[0].empty())
                     {
-                        for (auto& b : cab) y = b.process (y, c);
-                        for (auto& b : micEq) y = b.process (y, c);
-                        if (room > 0.001f && ! roomLine[0].empty())
-                        {
-                            const int pos = roomPos + i;
-                            auto& line = roomLine[c];
-                            line[(size_t) (pos & roomMask)] = y;
-                            float r = 0;
-                            for (int t = 0; t < 4; ++t) r += line[(size_t) ((pos - taps[c][t]) & roomMask)] * tapGain[t];
-                            roomLP[c] += roomC * (r - roomLP[c]);
-                            y = y * (1.0f - 0.35f * room) + roomLP[c] * room;
-                        }
+                        const int pos = roomPos + i;
+                        auto& line = roomLine[c];
+                        line[(size_t) (pos & roomMask)] = y;
+                        float r = 0;
+                        for (int t = 0; t < 4; ++t) r += line[(size_t) ((pos - taps[c][t]) & roomMask)] * tapGain[t];
+                        roomLP[c] += roomC * (r - roomLP[c]);
+                        y = y * (1.0f - 0.35f * room) + roomLP[c] * room;
                     }
                     d[i] = y * level;
                 }

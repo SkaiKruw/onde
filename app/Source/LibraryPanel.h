@@ -1,5 +1,6 @@
-// Bibliothèque de sons (MIDI › Bibliothèque de sons, Ctrl+Maj+B) : les préréglages d'Onde Synth rangés par
-// famille. Un clic pose le son sur la piste sélectionnée (ou crée une piste) et le fait entendre aussitôt.
+// Bibliothèque de sons (MIDI › Bibliothèque de sons, Ctrl+Maj+B) : tous les sons rangés par famille d'instrument
+// (Pianos, Guitares, Basses…). Dans chaque famille, les instruments enregistrés d'abord, puis les sons de synthèse.
+// Un clic pose le son sur la piste sélectionnée (ou crée une piste) et le fait entendre aussitôt.
 #pragma once
 #include "EditContext.h"
 
@@ -8,7 +9,8 @@ namespace ondefx { struct SynthPreset; class SynthPlugin; }
 // Instruments réels : sons enregistrés (bibliothèques libres, Onde Échantillonneur) présentés comme des instruments.
 namespace realinstruments
 {
-    struct Entry { const char* name; const char* family; const char* library; const char* file; float roomSize, roomMix; const char* description; };
+    // control : réglages SFZ ajoutés par Onde (fichier « Onde - … » créé à côté de l'original, qui n'est pas modifié).
+    struct Entry { const char* name; const char* family; const char* library; const char* file; float roomSize, roomMix; const char* description; const char* control = nullptr; };
     const std::vector<Entry>& catalog();
     juce::File fileFor (const Entry&);
     bool available (const Entry&);                       // bibliothèque installée ?
@@ -31,14 +33,20 @@ public:
     static te::AudioTrack* applyToTrack (EditContext&, te::AudioTrack* track, const ondefx::SynthPreset&);
     void selectCategory (int);
     void choosePreset (int row, bool newTrack);
-    int numPresetsShown() const    { return isReal() ? shownReal.size() : shown.size(); }
-    bool isReal() const            { return category == 0; }
+    int numPresetsShown() const;                         // sons de la famille affichée (sans les titres)
+    int firstRow (bool recorded) const;                  // première ligne enregistrée / de synthèse (-1 : aucune)
+    static juce::StringArray families();
+    static juce::String familyOf (const ondefx::SynthPreset&);
+    static juce::String familyOf (const realinstruments::Entry&);
 
 private:
-    int getNumRows() override      { return numPresetsShown(); }
+    struct Row { juce::String header; const realinstruments::Entry* real = nullptr; const ondefx::SynthPreset* synth = nullptr; };
+    int getNumRows() override      { return rows.size(); }
     void paintListBoxItem (int row, juce::Graphics&, int w, int h, bool selected) override;
     void listBoxItemClicked (int row, const juce::MouseEvent&) override       { choosePreset (row, false); }
     void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override { choosePreset (row, true); }
+    void selectedRowsChanged (int row) override;          // un titre de section ne se sélectionne pas (flèches : il est sauté)
+    int lastSelected = -1;
     void timerCallback() override;
     void preview (te::AudioTrack&, bool drums);
 
@@ -46,8 +54,7 @@ private:
     juce::OwnedArray<juce::TextButton> categoryButtons;
     juce::StringArray categories;
     int category = 0;
-    juce::Array<const ondefx::SynthPreset*> shown;
-    juce::Array<const realinstruments::Entry*> shownReal;
+    juce::Array<Row> rows;
     te::Plugin::Ptr waitingSampler;                       // aperçu dès que les échantillons sont chargés
     juce::ListBox list;
     juce::TextButton newTrackButton, previewButton { juce::String::fromUTF8 ("Écouter") };

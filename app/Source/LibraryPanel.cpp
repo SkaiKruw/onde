@@ -4,6 +4,7 @@
 #include "Chains.h"
 #include "OndeSampler.h"
 #include "OndeFx2.h"
+#include "Libraries.h"
 
 namespace
 {
@@ -53,26 +54,40 @@ namespace realinstruments
             { "Basson", "Bois", "vsco2", "Instruments Onde/Bassoon - sus PSBassoon.sfz", 0.6f, 18.0f, "Basson, grave des bois" },
             { "Piccolo", "Bois", "vsco2", "Instruments Onde/Piccolo - Sus.sfz", 0.6f, 18.0f, "Petite flûte, brillante" },
             { "Saxophone alto", "Bois", "weresax", "Programs/Sax.sfz", 0.4f, 14.0f, "Saxophone alto, souffle et vibrato réglables" },
-            { "Basse électrique", "Basses", "growlybass", "growlybass_clean.sfz", 0.15f, 8.0f, "Basse électrique jouée aux doigts" },
-            { "Basse électrique saturée", "Basses", "growlybass", "growlybass_dirty.sfz", 0.15f, 8.0f, "La même, branchée dans un ampli poussé" },
+            { "Basse électrique", "Basses", "growlybass", "growlybass_clean.sfz", 0.15f, 8.0f, "Basse électrique jouée aux doigts", "note_offset=-12" },
+            { "Basse électrique saturée", "Basses", "growlybass", "growlybass_dirty.sfz", 0.15f, 8.0f, "La même, branchée dans un ampli poussé", "note_offset=-12" },
             { "Contrebasse jazz", "Basses", "doublebass", "d_smolken_rubner_bass_pizz.sfz", 0.35f, 14.0f, "Contrebasse pincée, walking bass" },
             { "Basse électrique Meatbass", "Basses", "meatbass", "Programs/04_pizz.sfz", 0.15f, 8.0f, "Basse électrique pincée, grave rond et épais" },
             { "Guitare Shiny (acoustique et électrique)", "Guitares", "shinyguitar", "Programs/main.sfz", 0.3f, 12.0f, "Guitare enregistrée en acoustique et en électrique, mélange réglable (CC 100)" },
             { "Guitare électrique (Emily)", "Guitares", "emilyguitar", "emily_clean.sfz", 0.3f, 12.0f, "Guitare électrique, notes et accords" },
-            { "Batterie acoustique", "Batteries et percussions", "virtuosity", "Programs/02-full-kit.sfz", 0.2f, 10.0f, "Batterie complète enregistrée, plusieurs micros" },
-            { "Glockenspiel", "Batteries et percussions", "vsco2", "Instruments Onde/Percussion - Glock glock medium.sfz", 0.6f, 20.0f, "Lames métalliques, scintillant" },
-            { "Marimba", "Batteries et percussions", "vsco2", "Instruments Onde/Percussion - Marimba Marimba hit Outrigger.sfz", 0.5f, 18.0f, "Lames de bois, chaleureux" },
-            { "Xylophone", "Batteries et percussions", "vsco2", "Instruments Onde/Percussion - Xylo Xylo Medium.sfz", 0.5f, 16.0f, "Lames de bois, sec et brillant" },
+            { "Batterie de club", "Batteries", "virtuosity", "Programs/Onde - batterie GM.sfz", 0.2f, 10.0f, "Vraie batterie (kit de club), plusieurs micros, General MIDI" },
+            { "Glockenspiel", "Percussions", "vsco2", "Instruments Onde/Percussion - Glock glock medium.sfz", 0.6f, 20.0f, "Lames métalliques, scintillant" },
+            { "Marimba", "Percussions", "vsco2", "Instruments Onde/Percussion - Marimba Marimba hit Outrigger.sfz", 0.5f, 18.0f, "Lames de bois, chaleureux" },
+            { "Xylophone", "Percussions", "vsco2", "Instruments Onde/Percussion - Xylo Xylo Medium.sfz", 0.5f, 16.0f, "Lames de bois, sec et brillant" },
         };
         return list;
     }
 
     juce::File fileFor (const Entry& e)
     {
+        // Batterie : version General MIDI créée par Onde à partir du kit installé.
+        if (juce::String::fromUTF8 (e.file).endsWith (libraries::gmDrumKitFile))
+        {
+            static juce::File made;
+            if (! made.existsAsFile()) made = libraries::ensureGmDrumKit();
+            if (made.existsAsFile()) return made;
+        }
         for (auto& root : ondefx::libraryRoots())
         {
             const auto f = root.getChildFile (e.library).getChildFile (juce::String::fromUTF8 (e.file));
-            if (f.existsAsFile()) return f;
+            if (! f.existsAsFile()) continue;
+            if (e.control == nullptr) return f;
+            // Réglages d'Onde : petit fichier qui inclut l'original (recréé si les réglages changent).
+            const auto wrapper = f.getSiblingFile ("Onde - " + f.getFileName());
+            const auto text = U ("// Réglages Onde : ") + juce::String::fromUTF8 (e.control) + "\n<control>\n" + juce::String::fromUTF8 (e.control)
+                              + "\n#include \"" + f.getFileName() + "\"\n";
+            if (! wrapper.existsAsFile() || wrapper.loadFileAsString() != text) wrapper.replaceWithText (text);
+            return wrapper.existsAsFile() ? wrapper : f;
         }
         return ondefx::librariesFolder().getChildFile (e.library).getChildFile (juce::String::fromUTF8 (e.file));
     }
@@ -137,10 +152,28 @@ namespace realinstruments
     }
 }
 
+juce::StringArray LibraryPanel::families()
+{
+    return { U ("Pianos"), U ("Claviers"), U ("Guitares"), U ("Basses"), U ("Cordes"), U ("Cuivres"), U ("Bois"),
+             U ("Batteries"), U ("Percussions"), U ("Nappes"), U ("Leads") };
+}
+
+juce::String LibraryPanel::familyOf (const realinstruments::Entry& e) { return juce::String::fromUTF8 (e.family); }
+
+juce::String LibraryPanel::familyOf (const ondefx::SynthPreset& p)
+{
+    // Les préréglages d'Onde Synth rejoignent la famille de l'instrument qu'ils imitent.
+    const auto cat = juce::String::fromUTF8 (p.category), name = juce::String::fromUTF8 (p.name);
+    if (cat == "Pianos") return name.contains (U ("électrique")) ? U ("Claviers") : U ("Pianos");
+    if (cat == "Cordes et cuivres") return name.contains ("Cuivres") ? U ("Cuivres") : U ("Cordes");
+    if (cat == U ("Cordes pincées")) return name == U ("Ukulélé") ? U ("Guitares") : U ("Cordes");
+    if (cat == "Cloches et percussions") return name == "Pluck" ? U ("Leads") : U ("Percussions");
+    return cat;
+}
+
 LibraryPanel::LibraryPanel (EditContext& c) : ctx (c)
 {
-    categories = ondefx::SynthPlugin::categories();
-    categories.insert (0, U ("Instruments réels"));
+    categories = families();
     for (int i = 0; i < categories.size(); ++i)
     {
         auto* b = categoryButtons.add (new juce::TextButton (categories[i]));
@@ -158,11 +191,13 @@ LibraryPanel::LibraryPanel (EditContext& c) : ctx (c)
     newTrackButton.onClick = [this] { if (list.getSelectedRow() >= 0) choosePreset (list.getSelectedRow(), true); };
     previewButton.onClick = [this]
     {
+        const int r = list.getSelectedRow();
+        if (r < 0 || r >= rows.size()) return;
         if (auto* t = ctx.getSelectedTrack())
             if (ctx.getInstrument (*t) != nullptr)
             {
-                if (isReal()) { if (auto* e = shownReal[list.getSelectedRow()]) preview (*t, juce::String::fromUTF8 (e->family).startsWith ("Batteries")); }
-                else if (auto* p = shown[list.getSelectedRow()]) preview (*t, describe (*p) == "Batterie");
+                if (auto* e = rows[r].real) preview (*t, familyOf (*e) == "Batteries");
+                else if (auto* p = rows[r].synth) preview (*t, familyOf (*p) == "Batteries");
             }
     };
     addAndMakeVisible (newTrackButton);
@@ -181,45 +216,83 @@ void LibraryPanel::selectCategory (int i)
 {
     category = juce::jlimit (0, categories.size() - 1, i);
     for (int k = 0; k < categoryButtons.size(); ++k) categoryButtons[k]->setToggleState (k == category, juce::dontSendNotification);
-    shown.clear();
-    shownReal.clear();
-    if (isReal()) for (auto& e : realinstruments::catalog()) shownReal.add (&e);
-    else for (auto& p : ondefx::SynthPlugin::presets())
-        if (juce::String::fromUTF8 (p.category) == categories[category]) shown.add (&p);
+    rows.clear();
+    const auto family = categories[category];
+    juce::Array<Row> real, synth;
+    for (auto& e : realinstruments::catalog()) if (familyOf (e) == family) real.add ({ {}, &e, nullptr });
+    for (auto& p : ondefx::SynthPlugin::presets()) if (familyOf (p) == family) synth.add ({ {}, nullptr, &p });
+    if (! real.isEmpty())  { rows.add ({ U ("Enregistrés · vrais instruments joués par des musiciens"), nullptr, nullptr }); rows.addArray (real); }
+    if (! synth.isEmpty()) { rows.add ({ U ("Synthèse · sons fabriqués par Onde, légers et modulables"), nullptr, nullptr }); rows.addArray (synth); }
     list.updateContent();
     list.deselectAllRows();
+    lastSelected = -1;
     repaint();
+}
+
+int LibraryPanel::numPresetsShown() const
+{
+    int n = 0;
+    for (auto& r : rows) if (r.header.isEmpty()) ++n;
+    return n;
+}
+
+int LibraryPanel::firstRow (bool recorded) const
+{
+    for (int i = 0; i < rows.size(); ++i) if (recorded ? rows[i].real != nullptr : rows[i].synth != nullptr) return i;
+    return -1;
+}
+
+void LibraryPanel::selectedRowsChanged (int row)
+{
+    if (row >= 0 && row < rows.size() && rows[row].header.isNotEmpty())
+    {
+        // Titre de section : sélection reportée sur le son voisin, dans le sens du déplacement.
+        int next = row > lastSelected ? row + 1 : row - 1;
+        if (next < 0 || next >= rows.size() || rows[next].header.isNotEmpty()) next = row + 1;
+        if (next >= 0 && next < rows.size() && rows[next].header.isEmpty()) { list.selectRow (next); return; }
+        list.deselectAllRows();
+        return;
+    }
+    lastSelected = row;
 }
 
 void LibraryPanel::paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected)
 {
-    if (isReal())
+    if (row < 0 || row >= rows.size()) return;
+    const auto& item = rows.getReference (row);
+    const auto colour = categoryColours[category % 8];
+    if (item.header.isNotEmpty())
     {
-        auto* e = shownReal[row];
-        if (e == nullptr) return;
-        const bool ok = realinstruments::available (*e);
-        const auto colour = juce::Colour (0xffe5a04e);
-        if (selected) { g.setColour (colour.withAlpha (0.22f)); g.fillRect (0, 0, w, h); }
-        // Nouvelle famille : petit titre au-dessus de la ligne.
-        g.setColour (ok ? colour : theme::dim); g.fillEllipse (10.0f, h * 0.5f - 5.0f, 10.0f, 10.0f);
-        g.setColour (ok ? theme::text : theme::muted); g.setFont (theme::ui (14.0f, selected));
-        g.drawText (juce::String::fromUTF8 (e->name), 30, 2, w - 200, h / 2 + 2, juce::Justification::bottomLeft, true);
+        // Titre de section : instruments enregistrés, puis synthèse.
+        g.setColour (juce::Colour (0xff1d2026)); g.fillRect (0, 0, w, h);
+        g.setColour (colour); g.setFont (theme::ui (11.5f, true));
+        g.drawText (item.header.upToFirstOccurrenceOf (U (" · "), false, false).toUpperCase(), 14, 0, 140, h - 5, juce::Justification::bottomLeft);
         g.setColour (theme::dim); g.setFont (theme::ui (11.0f));
-        g.drawText (juce::String::fromUTF8 (e->description), 30, h / 2 + 2, w - 200, h / 2 - 4, juce::Justification::topLeft, true);
-        g.setFont (theme::ui (11.5f));
-        g.setColour (ok ? theme::dim : theme::warn);
-        g.drawText (ok ? juce::String::fromUTF8 (e->family) : U ("à télécharger"), w - 165, 0, 155, h, juce::Justification::centredRight);
+        g.drawText (item.header.fromFirstOccurrenceOf (U (" · "), false, false), 134, 0, w - 144, h - 5, juce::Justification::bottomLeft, true);
+        g.setColour (juce::Colours::white.withAlpha (0.07f)); g.fillRect (0, h - 1, w, 1);
         return;
     }
-    auto* p = shown[row];
-    if (p == nullptr) return;
-    const auto colour = categoryColours[category % 8];
     if (selected) { g.setColour (colour.withAlpha (0.22f)); g.fillRect (0, 0, w, h); }
-    g.setColour (colour); g.fillRoundedRectangle (10.0f, h * 0.5f - 5.0f, 10.0f, 10.0f, 3.0f);
-    g.setColour (theme::text); g.setFont (theme::ui (14.0f, selected));
-    g.drawText (juce::String::fromUTF8 (p->name), 30, 0, w - 160, h, juce::Justification::centredLeft, true);
-    g.setColour (theme::dim); g.setFont (theme::ui (11.5f));
-    g.drawText (describe (*p), w - 130, 0, 120, h, juce::Justification::centredRight);
+    if (auto* e = item.real)
+    {
+        const bool ok = realinstruments::available (*e);
+        g.setColour (ok ? colour : theme::dim); g.fillEllipse (14.0f, h * 0.5f - 5.0f, 10.0f, 10.0f);
+        g.setColour (ok ? theme::text : theme::muted); g.setFont (theme::ui (14.0f, selected));
+        g.drawText (juce::String::fromUTF8 (e->name), 34, 2, w - 190, h / 2 + 2, juce::Justification::bottomLeft, true);
+        g.setColour (theme::dim); g.setFont (theme::ui (11.0f));
+        g.drawText (juce::String::fromUTF8 (e->description), 34, h / 2 + 2, w - 190, h / 2 - 4, juce::Justification::topLeft, true);
+        g.setFont (theme::ui (11.5f));
+        g.setColour (ok ? theme::dim : theme::warn);
+        g.drawText (ok ? U ("Enregistré") : U ("à télécharger"), w - 150, 0, 140, h, juce::Justification::centredRight);
+    }
+    else if (auto* p = item.synth)
+    {
+        g.setColour (colour); g.fillRoundedRectangle (14.0f, h * 0.5f - 5.0f, 10.0f, 10.0f, 3.0f);
+        g.setColour (theme::text); g.setFont (theme::ui (14.0f, selected));
+        g.drawText (juce::String::fromUTF8 (p->name), 34, 0, w - 190, h, juce::Justification::centredLeft, true);
+        g.setColour (theme::dim); g.setFont (theme::ui (11.5f));
+        g.drawText (describe (*p), w - 150, 0, 140, h, juce::Justification::centredRight);
+    }
 }
 
 te::AudioTrack* LibraryPanel::applyToTrack (EditContext& c, te::AudioTrack* t, const ondefx::SynthPreset& preset)
@@ -265,10 +338,9 @@ te::AudioTrack* LibraryPanel::applyToTrack (EditContext& c, te::AudioTrack* t, c
 
 void LibraryPanel::choosePreset (int row, bool newTrack)
 {
-    if (isReal())
+    if (row < 0 || row >= rows.size() || ctx.edit == nullptr) return;
+    if (auto* e = rows[row].real)
     {
-        auto* e = shownReal[row];
-        if (e == nullptr || ctx.edit == nullptr) return;
         list.selectRow (row, true, true);
         if (! realinstruments::available (*e))
         {
@@ -285,15 +357,15 @@ void LibraryPanel::choosePreset (int row, bool newTrack)
         previewTrack = t->itemID;
         return;
     }
-    auto* p = shown[row];
-    if (p == nullptr || ctx.edit == nullptr) return;
+    auto* p = rows[row].synth;
+    if (p == nullptr) return;                              // titre de section
     list.selectRow (row, true, true);
     auto* t = newTrack ? nullptr : ctx.getSelectedTrack();
     t = applyToTrack (ctx, t, *p);
     if (t == nullptr) { status.setText (U ("Impossible de poser ce son"), juce::dontSendNotification); return; }
     status.setText (U ("« ") + juce::String::fromUTF8 (p->name) + U (" » sur la piste « ") + t->getName()
                     + U (" » · jouez-le avec le clavier (Ctrl+Maj+K) ou un clavier MIDI"), juce::dontSendNotification);
-    preview (*t, describe (*p) == "Batterie");
+    preview (*t, familyOf (*p) == "Batteries");
 }
 
 void LibraryPanel::preview (te::AudioTrack& t, bool drums)
@@ -343,7 +415,7 @@ void LibraryPanel::timerCallback()
             {
                 status.setText (U ("« ") + t->getName() + U (" » prêt · jouez-le avec le clavier (Ctrl+Maj+K) ou un clavier MIDI"), juce::dontSendNotification);
                 auto* e = realinstruments::find (t->getName());
-                preview (*t, e != nullptr && juce::String::fromUTF8 (e->family).startsWith ("Batteries"));
+                preview (*t, e != nullptr && familyOf (*e) == "Batteries");
             }
         }
     }
@@ -364,8 +436,7 @@ void LibraryPanel::paint (juce::Graphics& g)
     g.setColour (theme::text); g.setFont (theme::ui (15.0f, true));
     g.drawText (U ("Bibliothèque de sons"), 14, 8, 300, 24, juce::Justification::centredLeft);
     g.setColour (theme::muted); g.setFont (theme::ui (12.0f));
-    g.drawText (isReal() ? U ("Instruments enregistrés (vrais musiciens) · clic : poser sur la piste et écouter · double-clic : nouvelle piste")
-                         : U ("Sons de synthèse d'Onde · clic : poser le son sur la piste sélectionnée et l'écouter · double-clic : nouvelle piste"),
+    g.drawText (U ("Clic : poser le son sur la piste sélectionnée et l'écouter · double-clic : nouvelle piste avec ce son"),
                 14, 30, getWidth() - 28, 18, juce::Justification::centredLeft, true);
 }
 

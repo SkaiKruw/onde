@@ -190,8 +190,14 @@ namespace drummer
     te::MidiClip* addDrummerTrack (EditContext& ctx, int bars)
     {
         if (ctx.edit == nullptr) return nullptr;
-        auto* kit = ondefx::SynthPlugin::findPreset ("Batterie acoustique");
-        auto* t = LibraryPanel::applyToTrack (ctx, nullptr, *kit);
+        // La vraie batterie enregistrée si sa bibliothèque est installée (rangée en General MIDI comme le batteur),
+        // sinon la batterie de synthèse d'Onde.
+        te::AudioTrack* t = nullptr;
+        if (auto* real = realinstruments::find ("Batterie de club"); real != nullptr && realinstruments::available (*real))
+            t = realinstruments::applyToTrack (ctx, nullptr, *real);
+        if (t == nullptr)
+            if (auto* kit = ondefx::SynthPlugin::findPreset ("Batterie acoustique"))
+                t = LibraryPanel::applyToTrack (ctx, nullptr, *kit);
         if (t == nullptr) return nullptr;
         t->setName ("Batteur");
         t->setColour (juce::Colour (0xffe08a3c));

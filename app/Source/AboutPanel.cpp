@@ -15,7 +15,13 @@ static juce::String buildDate()
 
 juce::StringArray AboutPanel::whatsNew()
 {
-    return { U ("0.7.1 : l'installateur Windows de la 0.7 ne démarrait pas sur certains PC (runtime Visual C++), corrigé"),
+    return { U ("Plus de plantage en changeant d'instrument pendant qu'il joue (basses, pianos…)"),
+             U ("Bibliothèque de sons rangée par instrument : dans Pianos, les vrais pianos puis ceux de synthèse"),
+             U ("Batterie enregistrée au format General MIDI : charleston qui s'étouffe, toms accordés, grosse caisse équilibrée"),
+             U ("Instruments enregistrés au même volume, notes égales sur toute la tessiture, basse à la bonne octave, piano centré"),
+             U ("Onde Ampli : baffles par réponse impulsionnelle de haut-parleur, saturation sans grésillement (x8)"),
+             U ("Onde Pédalier : overdrive, distorsion et fuzz sans repliement, réverbération à deux ressorts"),
+             U ("0.7.1 : l'installateur Windows de la 0.7 ne démarrait pas sur certains PC (runtime Visual C++), corrigé"),
              U ("Version macOS (Apple Silicon et Intel)"),
              U ("Onde Pédalier : 16 pédales à choisir et ranger dans l'ordre (glisser), interrupteurs au pied"),
              U ("Instruments réels en tête de la bibliothèque de sons : piano à queue, cordes, cuivres, bois, basses…"),

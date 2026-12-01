@@ -10,6 +10,7 @@
 #include "OndeSampler.h"
 #include "Pedalboard.h"
 #include "LibraryPanel.h"
+#include "SoundCheck.h"
 #include "Libraries.h"
 #include "OndeSynth.h"
 #include "OndeFx2.h"
@@ -280,6 +281,50 @@ namespace
             }
             check (bad.isEmpty(), U ("instruments réels : ") + juce::String (ok) + "/" + juce::String ((int) realinstruments::catalog().size())
                                   + U (" jouables") + (bad.isEmpty() ? juce::String() : U (" ; à revoir : ") + bad.joinIntoString (", ")));
+
+            // Changer d'instrument pendant qu'il joue (cas de la bibliothèque de sons : l'aperçu sonne, on clique sur le
+            // suivant) : le rendu continue sur un autre thread, comme le thread audio, sans jamais s'arrêter.
+            juce::Array<juce::File> files;
+            for (auto& e : realinstruments::catalog()) if (realinstruments::available (e)) files.add (realinstruments::fileFor (e));
+            if (files.size() >= 2)
+            {
+                auto plugin = edit->getPluginCache().createNewPlugin (ondefx::SamplerPlugin::xmlTypeName, {});
+                auto* s = dynamic_cast<ondefx::SamplerPlugin*> (plugin.get());
+                s->initialise ({ te::TimePosition(), 48000.0, 256 });
+                std::atomic<bool> stop { false }, finite { true };
+                std::atomic<int> blocks { 0 };
+                std::thread audio ([&]
+                {
+                    juce::AudioBuffer<float> b (2, 256);
+                    juce::Random rnd (7);
+                    for (int k = 0; ! stop; ++k)
+                    {
+                        te::MidiMessageArray midi;
+                        const int note = 28 + rnd.nextInt (60);
+                        midi.addMidiMessage (juce::MidiMessage::noteOn (1, note, (juce::uint8) (40 + rnd.nextInt (87))), 0.0, {});
+                        if (k % 3 == 0) midi.addMidiMessage (juce::MidiMessage::noteOff (1, 28 + rnd.nextInt (60)), 0.001, {});
+                        if (k % 50 == 0) midi.addMidiMessage (juce::MidiMessage::controllerEvent (1, 64, k % 100 == 0 ? 127 : 0), 0.002, {});
+                        te::PluginRenderContext rc (&b, 0, 256, &midi, 0.0, {}, true, false, true, false);
+                        s->applyToBuffer (rc);
+                        for (int c = 0; c < 2; ++c) if (! std::isfinite (b.getSample (c, 100))) finite = false;
+                        ++blocks;
+                        std::this_thread::sleep_for (std::chrono::microseconds (300));
+                    }
+                });
+                juce::Random pickRnd (3);
+                for (int round = 0; round < 30; ++round)
+                {
+                    s->loadInstrument (files[pickRnd.nextInt (files.size())]);
+                    // Parfois on change avant la fin du chargement, parfois après quelques notes.
+                    juce::MessageManager::getInstance()->runDispatchLoopUntil (round % 3 == 0 ? 5 : 30);
+                    if (round % 2 == 0) s->waitUntilLoaded (120000);
+                    juce::MessageManager::getInstance()->runDispatchLoopUntil (round % 4 == 0 ? 2500 : 40);
+                }
+                s->waitUntilLoaded (120000);
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
+                stop = true; audio.join();
+                check (finite && blocks > 100, U ("changement d'instrument pendant le jeu (30 changements, ") + juce::String (blocks.load()) + U (" blocs rendus)"));
+            }
         }
         EditContext::destroyEdit (edit);
         std::printf ("\n%s\n", failures == 0 ? "BIBLIOTHEQUES OK" : "DES VERIFICATIONS ECHOUENT");
@@ -495,6 +540,11 @@ public:
             const int code = runRenderTest (*engine, juce::File::getCurrentWorkingDirectory().getChildFile (args[1].isEmpty() ? "rendu-test" : args[1].unquoted()));
             setApplicationReturnValue (code);
             quit();
+            return;
+        }
+        if (args[0] == "--ecoute")
+        {
+            juce::MessageManager::callAsync ([this, args] { setApplicationReturnValue (soundcheck::run (*engine, args)); quit(); });
             return;
         }
         if (args[0] == "--library")
@@ -1965,9 +2015,9 @@ private:
                 check (metro && clickDir.getChildFile ("0-fort.wav").existsAsFile(), U ("métronome : volume 40 %, décompte d'une mesure, sons d'Onde écrits"));
 
                 // Mises à jour : comparaison de versions et lecture de la réponse du dépôt.
-                const auto rel = updates::parseRelease (R"({"tag_name":"v0.7.1","html_url":"https://example.org/r","body":"x"})");
+                const auto rel = updates::parseRelease (R"({"tag_name":"v99.0.1","html_url":"https://example.org/r","body":"x"})");
                 check (updates::isNewer ("0.7", "0.6") && ! updates::isNewer ("0.6", "0.6") && updates::isNewer ("v0.6.1", "0.6") && ! updates::isNewer ("0.5.9", "0.6")
-                       && rel.ok && rel.newer && rel.latest == "0.7.1",
+                       && rel.ok && rel.newer && rel.latest == "99.0.1",
                        U ("mises à jour : 0.7 plus récente que 0.6, réponse lue (") + rel.latest + ")");
                 AboutPanel about2;
                 snapshot (about2, dir.getChildFile ("43-a-propos.png"));
@@ -1981,9 +2031,12 @@ private:
                 {
                     ++instruments;
                     if (auto* s = dynamic_cast<ondefx::SynthPlugin*> (inst)) sounds.add (s->getPresetName());
+                    else if (dynamic_cast<ondefx::SamplerPlugin*> (inst) != nullptr) sounds.add (U ("Batterie enregistrée"));
                 }
+            // Batteur : la vraie batterie si sa bibliothèque est installée, sinon celle de synthèse.
+            const auto beatSounds = sounds.joinIntoString (",");
             check (prod.joinIntoString (",").startsWith (U ("Batteur,808,Accords,Mélodie,Voix")) && instruments == 4
-                   && sounds.joinIntoString (",") == U ("Batterie acoustique,Sub 808,Piano électrique,Pluck")
+                   && (beatSounds == U ("Batterie acoustique,Sub 808,Piano électrique,Pluck") || beatSounds == U ("Batterie enregistrée,Sub 808,Piano électrique,Pluck"))
                    && ! mc->getEdit()->hasChangedSinceSaved(),
                    U ("modèle « Beat » : ") + prod.joinIntoString (", ") + U (" (sons : ") + sounds.joinIntoString (", ") + ")");
             const auto saved = dir.getChildFile (U ("projet récent.onde"));
@@ -2758,8 +2811,19 @@ private:
                                                                        + juce::String (lib ? lib->numPresetsShown() : 0) + U (" sons dans la première famille"));
                     if (lib != nullptr)
                     {
+                        // Familles par instrument : chaque famille du catalogue a sa place, sans doublon ni oubli.
+                        int placed = 0; juce::StringArray orphans;
+                        for (auto& p : ondefx::SynthPlugin::presets())
+                            if (LibraryPanel::families().contains (LibraryPanel::familyOf (p))) ++placed; else orphans.add (juce::String::fromUTF8 (p.name));
+                        for (auto& e : realinstruments::catalog())
+                            if (LibraryPanel::families().contains (LibraryPanel::familyOf (e))) ++placed; else orphans.add (juce::String::fromUTF8 (e.name));
+                        check (orphans.isEmpty(), U ("bibliothèque rangée par instrument : ") + juce::String (placed) + U (" sons dans ")
+                                                  + juce::String (LibraryPanel::families().size()) + U (" familles") + (orphans.isEmpty() ? juce::String() : U (" ; sans famille : ") + orphans.joinIntoString (", ")));
+                        lib->selectCategory (0);                       // Pianos : enregistrés, puis synthèse
+                        check (lib->firstRow (true) >= 0 && lib->firstRow (false) > lib->firstRow (true),
+                               U ("famille Pianos : pianos enregistrés puis pianos de synthèse"));
                         lib->selectCategory (2);
-                        lib->choosePreset (0, false);
+                        lib->choosePreset (lib->firstRow (false), false);
                         pump (300);
                         snapshot (*lib, dir.getChildFile ("19-bibliotheque.png"));
                         if (auto* dw = lib->findParentComponentOfClass<juce::DialogWindow>()) delete dw;
